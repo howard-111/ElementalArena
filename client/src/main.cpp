@@ -1,0 +1,251 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstdio>
+#include <iostream>
+#include <cerrno>           // errno / EINTR
+#include <cstddef>          // size_t
+#include <csignal>          // signal()
+#include <string>
+#include <exception>
+#include <stdexcept>
+#include <vector>
+#include <sys/select.h>
+
+#include "Framing.h"
+#include "Protocol.h"
+
+bool send_frame(int fd, const std::vector<unsigned char>& frame)
+{
+    std::size_t sent = 0;
+    // send() 可能不會一次送出所有訊息 用 sent 紀錄已送出訊息長度以供未送完時傳送尚未傳送的部分
+    while (sent < frame.size())
+    {
+        const auto count = send(fd, frame.data() + sent, frame.size() - sent, 0);
+
+        if (count < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        if (count <= 0)
+        {
+            return false;
+        }
+
+        sent += static_cast<std::size_t>(count);
+    }
+
+    return true;
+}
+
+bool read_buffer(int fd, std::vector<unsigned char>& buffer, unsigned char (&chunk)[4096], std::string& text)
+{
+    while (!try_extract(buffer, text))
+    {
+        const auto count = recv(fd, chunk, sizeof(chunk), 0);
+
+        if (count < 0 && errno == EINTR)
+            continue;
+        
+        if (count <= 0)
+        {
+            return false;
+        }
+
+        buffer.insert(buffer.end(), chunk, chunk + count);
+    }
+
+    return true;
+}
+
+int main(int argc, char* argv[])
+{
+    if (argc < 2)
+    {
+        std::cout << "usage: ./arena_client nickname";
+        return 1;
+    }
+
+    const int serverFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (serverFd == -1)
+    {
+        std::perror("socket");
+        return 1;
+    }
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(9000);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(serverFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == -1)
+    {
+        std::perror("connect");
+        close(serverFd);
+        return 1;
+    }
+
+    if (serverFd >= FD_SETSIZE)
+    {
+        std::cerr << "Cannot monitor server socket\n";
+        close(serverFd);
+        return 1;
+    }
+
+    std::cout << "Connected to 127.0.0.1::9000\n";
+    
+    // 忽略 SIGPIPE 訊號 避免無預警關閉連線後因繼續傳送訊息而導致 process termination
+    // 會在之後自行處理連線關閉
+    std::signal(SIGPIPE, SIG_IGN);
+
+    // -----------------------------------------------------------------------------------------------------
+    // 第一階段： 送玩家暱稱給 server
+    // -----------------------------------------------------------------------------------------------------
+    std::string nickname;
+    nickname = argv[1];
+
+    const auto hello = make_message("HELLO", {{"nickname", nickname}});
+    const auto frame = encode(hello.dump()); // dump 出 message 字串, frame 是一個 byte array
+    
+    if (!send_frame(serverFd, frame))
+    {
+        std::cerr << "Failed to send frame\n";
+
+        close(serverFd);
+        return 1;
+    }
+
+    std::cout << "Sent HELLO as " << nickname << "\n";
+
+    // 接收訊息用的
+    unsigned char chunk[4096];
+    std::vector<unsigned char> recv_buffer;
+    std::string text;
+
+    try
+    {
+        // -----------------------------------------------------------------------------------------------------
+        // 第二階段： 接收 WELCOME 訊息以及玩家 id
+        // -----------------------------------------------------------------------------------------------------
+        if (!read_buffer(serverFd, recv_buffer, chunk, text))
+        {
+            std::cerr << "Failed to read buffer\n";
+            return 1;
+        }
+
+        const auto message = parse_message(text);
+
+        if (message.at("type") == "ERROR")
+        {
+            const auto& payload = message.at("payload");
+            const auto code = payload.at("code").get<std::string>();
+            const auto detail = payload.at("message").get<std::string>();
+            throw std::runtime_error(code + ": " + detail);
+        }
+
+        if (message.at("type") != "WELCOME")
+            throw std::runtime_error("Expected WELCOME from server");
+
+        const auto& id = message.at("payload").at("player_id");
+        if (!id.is_number_integer() || (id != 0 && id != 1))
+            throw std::runtime_error("Invalid player_id in WELCOME");
+        
+        std::cout << "Joined as player " << id.get<int>() << ". Enter quit to disconnect.\n";
+
+        // -----------------------------------------------------------------------------------------------------
+        // 第三階段：收各種訊息並顯示封包內容（僅為暫時框架，之後改）
+        // -----------------------------------------------------------------------------------------------------
+        while (true)
+        {
+            while (try_extract(recv_buffer, text))
+            {
+               const auto message = parse_message(text);
+               std::cout << message.dump(2) << '\n';
+            }
+
+            fd_set readable; // serverFd & user input
+            FD_ZERO(&readable);
+            FD_SET(serverFd, &readable);
+            FD_SET(STDIN_FILENO, &readable);
+
+            if (select(serverFd + 1, &readable, nullptr, nullptr, nullptr) == -1)
+            {
+                if (errno == EINTR)
+                    continue;
+                throw std::runtime_error("select");
+            }
+
+            if (FD_ISSET(serverFd, &readable)) 
+            {
+                const auto count = recv(serverFd, chunk, sizeof(chunk), 0);
+
+                if (count < 0) 
+                {
+                    if (errno != EINTR) 
+                    {
+                        std::perror("recv");
+                        throw std::runtime_error("Could not receive server data");
+                    }
+                } 
+                else if (count == 0) 
+                {
+                    std::cout << "Server disconnected.\n";
+                    break;
+                } 
+                else 
+                {
+                    recv_buffer.insert(recv_buffer.end(), chunk, chunk + count);
+                }
+            }
+            if (FD_ISSET(STDIN_FILENO, &readable))
+            {
+                std::string line;
+                if (std::getline(std::cin, line))
+                {
+                    if (line == "quit")
+                    {
+                        const auto message = make_message("LEAVE", nlohmann::json::object());
+                        if (!send_frame(serverFd, encode(message.dump())))
+                        {
+                            throw std::runtime_error("Could not send LEAVE");
+                        }
+                        break;
+                    }
+                    if (line.compare(0, 7, "signal ") == 0) 
+                    {
+                        const auto message = make_message("DEV_SIGNAL", {{"message", line.substr(7)}});
+
+                        if (!send_frame(serverFd, encode(message.dump()))) 
+                        {
+                            throw std::runtime_error("Could not send DEV_SIGNAL");
+                        }
+                    }
+                    if (line == "ping")
+                    {
+                        const auto message = make_message("PING", {{"nonce", 123}}); // 用 nonce(number used once) 確認 server 還能回覆
+
+                        if (!send_frame(serverFd, encode(message.dump())))
+                        {
+                            throw std::runtime_error("Could not send PING");
+                        }
+                    }
+                }
+                else // EOF
+                {
+                    break;
+                }
+            }
+        }
+    }
+    catch(const std::exception& e)
+    {
+        std::cerr << "Login failed: " << e.what() << '\n';
+        close(serverFd);
+        return 1;
+    }
+
+    close(serverFd);
+    return 0;
+}

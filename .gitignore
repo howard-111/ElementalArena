@@ -1,0 +1,13 @@
+# Local agent instructions, state and learning notes
+/AGENTS.md
+/STATE.md
+/.agents/
+/.codex/
+/.learning-local/
+/docs/workspace_guide.md
+
+# CMake build output
+/build/
+
+# macOS metadata
+.DS_Store
