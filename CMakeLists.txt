@@ -28,8 +28,14 @@ target_link_libraries(framing_test PRIVATE arena_common)
 add_test(NAME framing_test COMMAND framing_test)
 
 # server
-add_executable(arena_server server/src/main.cpp)
+add_executable(arena_server server/src/main.cpp server/src/Room.cpp server/src/Game.cpp server/src/SelectionMessages.cpp)
+target_include_directories(arena_server PRIVATE server/include)
 target_link_libraries(arena_server PRIVATE arena_common)
+
+add_executable(selection_test tests/selection_test.cpp server/src/Room.cpp server/src/Game.cpp server/src/SelectionMessages.cpp)
+target_include_directories(selection_test PRIVATE server/include)
+target_link_libraries(selection_test PRIVATE arena_common)
+add_test(NAME selection_test COMMAND selection_test)
 
 # client
 add_executable(arena_client client/src/main.cpp)

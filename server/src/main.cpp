@@ -16,7 +16,9 @@
 #include <csignal>      // 處理 SIGPIPE 
 
 #include "Framing.h"     
-#include "Protocol.h"    
+#include "Protocol.h"
+#include "Room.h"
+#include "SelectionMessages.h"
 
 // client 資訊，每個 client 都有獨立的 buffer
 struct ClientSession {
@@ -25,6 +27,7 @@ struct ClientSession {
     std::vector<unsigned char> outgoing;    // 寄
     std::string nickname;
 
+    int room_id=-1;
     int player_id = -1;                     // 只有完成 HELLO 訊息傳送的 client 才算是登入成功 並獲得 id
     bool closeAfterSend = false;
 
@@ -38,6 +41,18 @@ bool set_nonblocking(int fd)
         return false;
     
         return fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
+}
+
+// 先釋放房間位置，再由呼叫端關閉 socket 和清除連線。
+void leave_room(Room& room, ClientSession& client)
+{
+    if (client.room_id != room.id)
+        return;
+
+    room.remove_player(client.player_id);
+
+    client.room_id = -1;
+    client.player_id = -1;
 }
 
 constexpr std::size_t kMaxOutgoingBytes = 256 * 1024;
@@ -58,25 +73,61 @@ void queue_frame(ClientSession& client, const std::vector<unsigned char>& frame)
     client.outgoing.insert(client.outgoing.end(), frame.begin(), frame.end());
 }
 
-void broadcast_room_state(std::array<ClientSession, 3>& clients)
+void broadcast_room_state(const Room& room,std::array<ClientSession, 3>& clients)
 {
     auto players = nlohmann::json::array();
 
     for (std::size_t id = 0; id < clients.size(); id++)
     {
         const auto& client = clients[id];
-        if (client.fd != -1 && client.player_id >= 0)
+        if (client.fd != -1 && client.player_id >= 0 && client.room_id == room.id)
         {
-            players.push_back({{"id", client.player_id}, {"nickname", client.nickname}});
+            const auto& selection = room.selections.at(client.player_id);
+            // TODO(與 Client 組員確認)：目前雙方可看到尚未確認的元素選擇。
+            players.push_back({
+                {"id", client.player_id},
+                {"nickname", client.nickname},
+                {"first", element_name(selection.first)},
+                {"second", element_name(selection.second)},
+                {"confirmed", selection.confirmed}
+            });
         }
     }
 
-    const auto message = make_message("ROOM_STATE", {{"players", players}});
+    // TODO(與 Client 組員確認)：初始化資料暫放 ROOM_STATE.game，尚未定期送快照。
+    nlohmann::json game_state = nullptr;
+    if (room.game)
+    {
+        auto game_players = nlohmann::json::array();
+        for (const auto& player : room.game->players())
+        {
+            game_players.push_back({
+                {"id", player.player_id},
+                {"position", {{"x", player.position.x}, {"y", player.position.y}}},
+                {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
+                {"hp", player.hp}, {"max_hp", player.max_hp},
+                {"first", element_name(player.first)}, {"second", element_name(player.second)},
+                {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}}
+            });
+        }
+        game_state = {
+            {"tick", room.game->tick()},
+            {"arena", {{"width", Game::width}, {"height", Game::height}}},
+            {"players", game_players}
+        };
+    }
+
+    const auto message = make_message("ROOM_STATE", {
+        {"room_id", room.id},
+        {"state", room_state_name(room.state)},
+        {"players", players},
+        {"game", game_state}
+    });
     const auto frame = encode(message.dump());
 
     for (auto& client : clients)
     {
-        if (client.fd != -1 && client.player_id >= 0)
+        if (client.fd != -1 && client.player_id >= 0 && client.room_id == room.id)
         {
             queue_frame(client, frame);
         }
@@ -125,8 +176,9 @@ int main()
     }
 
     std::array<ClientSession, 3> clients{};
+    Room room{1};
     std::cout << "Listening on 127.0.0.1:9000\n";
-
+    int next_player_id=0;
     while (true)
     {
         // 如果有連線的 outgoing buffer 滿了就斷開連線
@@ -146,12 +198,13 @@ int main()
                     roomChanged = true;
                 }
 
+                leave_room(room, client);
                 close(client.fd);
                 client = ClientSession{};
             }
             if (roomChanged) 
             {
-                broadcast_room_state(clients);
+                broadcast_room_state(room,clients);
             }
         } while (roomChanged);
 
@@ -202,15 +255,17 @@ int main()
             
             if (count <= 0)
             {
+                leave_room(room, client);
                 close(client.fd);
                 client = ClientSession{};
-                broadcast_room_state(clients);
+                broadcast_room_state(room,clients);
                 continue;
             }
 
             client.outgoing.erase(client.outgoing.begin(), client.outgoing.begin() + count);
             if (client.closeAfterSend && client.outgoing.empty())
             {
+                leave_room(room, client);
                 close(client.fd);
                 client = ClientSession{};
             }
@@ -236,9 +291,10 @@ int main()
                 if (count < 0)
                     std::perror("recv");
                 // count 為 0 代表連線已經結束了 所以會回傳 0 而非 errno == EWOULDBLOCK 之類的
+                leave_room(room, client);
                 close(client.fd);
                 client = ClientSession{};
-                broadcast_room_state(clients);
+                broadcast_room_state(room,clients);
                 std::cout << "Slot " << id << " disconnected\n";
                 continue;
             }
@@ -264,23 +320,31 @@ int main()
                         if (name.empty() || name.size() > 32)
                             throw std::runtime_error("Nickname is empty or too long");
 
-                        bool taken[2]{};
-                        for (const auto& session: clients)
+                        if (room.state == RoomState::PLAYING || room.state == RoomState::FINISHED)
                         {
-                            if (session.player_id >= 0)
-                            {
-                                taken[session.player_id] = true;
-                            }
-                        }
-                        if (taken[0] && taken[1]) // 都占滿了
-                        {
-                            const auto error = make_message("ERROR", {{"code", "ROOM_FULL"}, {"message", "Room is full"}});
+                            const auto error = make_message("ERROR", {
+                                {"code", "ROOM_UNAVAILABLE"}, {"message", "Match already started; wait for the room to empty"}
+                            });
                             queue_frame(client, encode(error.dump()));
                             client.closeAfterSend = true;
                             break;
                         }
 
-                        client.player_id = taken[0] ? 1 : 0;
+                        if (!room.add_player(next_player_id))
+                        {
+                            const auto error = make_message(
+                                "ERROR",
+                                {{"code", "ROOM_FULL"}, {"message", "Room is full"}}
+                            );
+
+                            queue_frame(client, encode(error.dump()));
+                            client.closeAfterSend = true;
+                            break;
+                        }
+
+                        // 分配 ID，再把計數器加 1
+                        client.player_id = next_player_id++;
+                        client.room_id = room.id;
                         client.nickname = name;
 
                         std::cout << "Player " << client.player_id << " joined: " << client.nickname << '\n';
@@ -290,11 +354,29 @@ int main()
                         const auto frame = encode(welcome.dump());
 
                         queue_frame(client, frame);
-                        broadcast_room_state(clients);
+                        broadcast_room_state(room,clients);
                     }
                     else if (message.at("type") == "HELLO") // 不是第一次但還送 HELLO 
                     {
                         throw std::runtime_error("Expected message other than HELLO");
+                    }
+                    else if (message.at("type") == "SELECT_ELEMENTS" ||
+                             message.at("type") == "CONFIRM_SELECTION")
+                    {
+                        if (client.room_id != room.id)
+                        {
+                            const auto error = make_message("ERROR", {
+                                {"code", "NOT_IN_ROOM"}, {"message", "Player is not in this room"}
+                            });
+                            queue_frame(client, encode(error.dump()));
+                            continue;
+                        }
+
+                        const auto error = handle_selection_message(room, client.player_id, message);
+                        if (error)
+                            queue_frame(client, encode(error->dump()));
+                        else
+                            broadcast_room_state(room, clients);
                     }
                     // 其他類型的訊息處理
                     // player 間的訊息交流由 server 集中處理 (DEV_SIGNAL)
@@ -336,9 +418,10 @@ int main()
                     // 處理 client 離開的情況，要讓房間內的另一個人知道
                     else if (message.at("type") == "LEAVE")
                     {
+                        leave_room(room, client);
                         close(client.fd);
                         client = ClientSession{};
-                        broadcast_room_state(clients);
+                        broadcast_room_state(room,clients);
                         std::cout << "Slot " << id << " disconnected\n";
                         break;
                     }
@@ -347,9 +430,10 @@ int main()
             catch (const std::exception& error) 
             {
                 std::cerr << "Slot " << id << ": " << error.what() << '\n';
+                leave_room(room, client);
                 close(client.fd);
                 client = ClientSession{};
-                broadcast_room_state(clients);
+                broadcast_room_state(room,clients);
             }
         }
         // 接受新的連線

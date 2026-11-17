@@ -11,6 +11,7 @@
 #include <exception>
 #include <stdexcept>
 #include <vector>
+#include <limits>
 #include <sys/select.h>
 
 #include "Framing.h"
@@ -149,7 +150,8 @@ int main(int argc, char* argv[])
             throw std::runtime_error("Expected WELCOME from server");
 
         const auto& id = message.at("payload").at("player_id");
-        if (!id.is_number_integer() || (id != 0 && id != 1))
+        // 玩家 ID 在 Server 本次執行期間遞增，不再限制為房內的 0 / 1。
+        if (!id.is_number_integer() || id < 0 || id > std::numeric_limits<int>::max())
             throw std::runtime_error("Invalid player_id in WELCOME");
         
         std::cout << "Joined as player " << id.get<int>() << ". Enter quit to disconnect.\n";
