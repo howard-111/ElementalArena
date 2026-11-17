@@ -40,3 +40,11 @@ add_test(NAME selection_test COMMAND selection_test)
 # client
 add_executable(arena_client client/src/main.cpp)
 target_link_libraries(arena_client PRIVATE arena_common)
+
+option(ARENA_WITH_SFML "Build the SFML client" OFF)
+if(ARENA_WITH_SFML)
+    find_package(SFML 3 CONFIG REQUIRED COMPONENTS Graphics)
+    add_executable(arena_gui client/src/main.cpp client/src/ArenaWindow.cpp)
+    target_compile_definitions(arena_gui PRIVATE ARENA_WITH_SFML)
+    target_link_libraries(arena_gui PRIVATE arena_common SFML::Graphics)
+endif()

@@ -51,14 +51,35 @@ void queue_frame(ClientSession& client, const std::vector<unsigned char>& frame)
     client.outgoing.insert(client.outgoing.end(), frame.begin(), frame.end());
 }
 
-void broadcast_room_state(const Room& room,std::array<ClientSession, 3>& clients)
+constexpr std::size_t maxPlayers = 6;
+constexpr std::size_t playersPerRoom = 2;
+constexpr std::size_t roomCount = maxPlayers / playersPerRoom;
+constexpr std::size_t extraConnections = 2;
+
+using Sessions = std::array<
+    ClientSession, roomCount * playersPerRoom + extraConnections>;
+using Rooms = std::vector<Room>;
+
+Rooms create_rooms()
+{
+    Rooms rooms;
+    rooms.reserve(roomCount);
+
+    for (std::size_t i = 0; i < roomCount; ++i)
+        rooms.emplace_back(static_cast<int>(i + 1));
+
+    return rooms;
+}
+
+void broadcast_room_state(const Room& room, Sessions& clients)
 {
     auto players = nlohmann::json::array();
 
     for (std::size_t id = 0; id < clients.size(); id++)
     {
         const auto& client = clients[id];
-        if (client.fd != -1 && client.player_id >= 0 && !client.dropPending)
+        if (client.fd != -1 && client.player_id >= 0 &&
+            client.room_id == room.id && !client.dropPending)
         {
             const auto& selection = room.selections.at(client.player_id);
             // TODO(與 Client 組員確認)：目前雙方可看到尚未確認的元素選擇。
@@ -105,32 +126,40 @@ void broadcast_room_state(const Room& room,std::array<ClientSession, 3>& clients
 
     for (auto& client : clients)
     {
-        if (client.fd != -1 && client.player_id >= 0 && !client.dropPending)
+        if (client.fd != -1 && client.player_id >= 0 &&
+            client.room_id == room.id && !client.dropPending)
         {
             queue_frame(client, frame);
         }
     }
 }
 
-HelloResult handle_hello(Room& room, int& nextPlayerId,
+HelloResult handle_hello(Rooms& rooms, int& nextPlayerId,
                          ClientSession& client,
-                         std::array<ClientSession, 3>& clients,
+                         Sessions& clients,
                          const nlohmann::json& message)
 {
     if (message.at("type") != "HELLO")
         throw std::runtime_error("Expected HELLO as the first message");
 
-    const auto name = message.at("payload").at("nickname").get<std::string>();
+    const auto& payload = message.at("payload");
+    const auto name = payload.at("nickname").get<std::string>();
     if (name.empty() || name.size() > 32)
         throw std::runtime_error("Nickname is empty or too long");
 
-    const bool unavailable = room.state == RoomState::PLAYING
-                          || room.state == RoomState::FINISHED;
-    if (unavailable || !room.add_player(nextPlayerId))
+    // create_rooms() stores rooms in ascending ID order.
+    auto room = rooms.begin();
+    for (; room != rooms.end(); ++room)
+    {
+        if (room->add_player(nextPlayerId))
+            break;
+    }
+
+    if (room == rooms.end())
     {
         const auto error = make_message("ERROR", {
-            {"code", unavailable ? "ROOM_UNAVAILABLE" : "ROOM_FULL"},
-            {"message", unavailable ? "Wait for the room to empty" : "Room is full"},
+            {"code", "ROOM_FULL"},
+            {"message", "No room is available to join"},
         });
         queue_frame(client, encode(error.dump()));
         client.closeAfterSend = true;
@@ -138,26 +167,36 @@ HelloResult handle_hello(Room& room, int& nextPlayerId,
     }
 
     client.player_id = nextPlayerId++;
+    client.room_id = room->id;
     client.nickname = name;
 
-    std::cout << "Player " << client.player_id << " joined: " << name << '\n';
-
-    const auto welcome = make_message("WELCOME", {{"player_id", client.player_id}});
+    const auto welcome = make_message("WELCOME", {
+        {"player_id", client.player_id},
+    });
     queue_frame(client, encode(welcome.dump()));
-    broadcast_room_state(room, clients);
+    broadcast_room_state(*room, clients);
+
+    std::cout << "Player " << client.player_id << " joined room "
+              << room->id << ": " << name << '\n';
+
     return HelloResult::Joined;
 }
 
 namespace {
 
-using Sessions = std::array<ClientSession, 3>;
-
-bool disconnect_client(Room& room, ClientSession& client)
+void disconnect_client(Rooms& rooms, Sessions& clients, ClientSession& client)
 {
-    const bool roomChanged = room.remove_player(client.player_id);
+    const int roomId = client.room_id;
+    const int playerId = client.player_id;
     close(client.fd);
     client = ClientSession{};
-    return roomChanged;
+
+    if (roomId == 0)
+        return;
+
+    auto& room = rooms[roomId - 1];
+    if (room.remove_player(playerId))
+        broadcast_room_state(room, clients);
 }
 
 int open_listener()
@@ -199,25 +238,21 @@ int open_listener()
     return listenFd;
 }
 
-void drop_pending_clients(Room& room, Sessions& clients)
+void drop_pending_clients(Rooms& rooms, Sessions& clients)
 {
-    bool roomChanged;
+    bool dropped;
     do
     {
-        roomChanged = false;
-
+        dropped = false;
         for (auto& client : clients)
         {
             if (!client.dropPending)
                 continue;
 
-            if (disconnect_client(room, client))
-                roomChanged = true;
+            disconnect_client(rooms, clients, client);
+            dropped = true;
         }
-
-        if (roomChanged)
-            broadcast_room_state(room, clients);
-    } while (roomChanged);
+    } while (dropped);
 }
 
 int prepare_socket_sets(int listenFd, const Sessions& clients, fd_set& readable, fd_set& writable)
@@ -248,7 +283,7 @@ int prepare_socket_sets(int listenFd, const Sessions& clients, fd_set& readable,
     return maxFd;
 }
 
-void flush_writable_clients(Room& room, Sessions& clients, fd_set& writable)
+void flush_writable_clients(Rooms& rooms, Sessions& clients, fd_set& writable)
 {
     for (auto& client : clients)
     {
@@ -263,8 +298,7 @@ void flush_writable_clients(Room& room, Sessions& clients, fd_set& writable)
 
         if (count <= 0)
         {
-            if (disconnect_client(room, client))
-                broadcast_room_state(room, clients);
+            disconnect_client(rooms, clients, client);
             continue;
         }
 
@@ -272,11 +306,11 @@ void flush_writable_clients(Room& room, Sessions& clients, fd_set& writable)
             client.outgoing.begin(), client.outgoing.begin() + count);
 
         if (client.closeAfterSend && client.outgoing.empty())
-            disconnect_client(room, client);
+            disconnect_client(rooms, clients, client);
     }
 }
 
-void read_ready_clients(Room& room, int& nextPlayerId,
+void read_ready_clients(Rooms& rooms, int& nextPlayerId,
                         Sessions& clients, fd_set& readable)
 {
     for (std::size_t id = 0; id < clients.size(); ++id)
@@ -299,8 +333,7 @@ void read_ready_clients(Room& room, int& nextPlayerId,
             if (count < 0)
                 std::perror("recv");
 
-            if (disconnect_client(room, client))
-                broadcast_room_state(room, clients);
+            disconnect_client(rooms, clients, client);
 
             std::cout << "Slot " << id << " disconnected\n";
             continue;
@@ -318,13 +351,16 @@ void read_ready_clients(Room& room, int& nextPlayerId,
 
                 if (client.player_id < 0)
                 {
-                    if (handle_hello(room, nextPlayerId, client, clients, message)
+                    if (handle_hello(rooms, nextPlayerId, client, clients, message)
                         == HelloResult::ClosingAfterSend)
                     {
                         break;
                     }
+                    continue;
                 }
-                else if (type == "HELLO")
+
+                Room& room = rooms[client.room_id - 1];
+                if (type == "HELLO")
                 {
                     throw std::runtime_error("Expected message other than HELLO");
                 }
@@ -354,8 +390,11 @@ void read_ready_clients(Room& room, int& nextPlayerId,
                     for (std::size_t other = 0; other < clients.size(); ++other)
                     {
                         auto& recipient = clients[other];
-                        if (other != id && recipient.fd != -1 && recipient.player_id >= 0)
+                        if (other != id && recipient.fd != -1 && recipient.player_id >= 0 &&
+                            recipient.room_id == room.id && !recipient.dropPending)
+                        {
                             queue_frame(recipient, frame);
+                        }
                     }
                 }
                 else if (type == "PING")
@@ -389,8 +428,7 @@ void read_ready_clients(Room& room, int& nextPlayerId,
                 }
                 else if (type == "LEAVE")
                 {
-                    if (disconnect_client(room, client))
-                        broadcast_room_state(room, clients);
+                    disconnect_client(rooms, clients, client);
 
                     std::cout << "Slot " << id << " disconnected\n";
                     break;
@@ -400,8 +438,7 @@ void read_ready_clients(Room& room, int& nextPlayerId,
         catch (const std::exception& error)
         {
             std::cerr << "Slot " << id << ": " << error.what() << '\n';
-            if (disconnect_client(room, client))
-                broadcast_room_state(room, clients);
+            disconnect_client(rooms, clients, client);
         }
     }
 }
@@ -432,10 +469,9 @@ void accept_client(int listenFd, Sessions& clients)
             break;
         }
     }
-    // 目前最多只能提供三個玩家連線
     if (!assigned)
     {
-        std::cout << "Both connection slots are occupied\n";
+        std::cout << "All connection slots are occupied\n";
         close(fd);
     }
 }
@@ -467,10 +503,10 @@ void update_game(Room& room, Sessions& clients)
         const int playerId = game.players()[i].player_id;
         const auto session = std::find_if(
             clients.begin(), clients.end(),
-            [playerId](const ClientSession& client) 
+            [playerId, roomId = room.id](const ClientSession& client)
             {
                 return client.fd != -1 && !client.dropPending
-                    && client.player_id == playerId;
+                    && client.room_id == roomId && client.player_id == playerId;
             });
 
         if (session == clients.end())
@@ -503,7 +539,8 @@ void update_game(Room& room, Sessions& clients)
 
     for (auto& client : clients)
     {
-        if (client.fd != -1 && client.player_id >= 0 && !client.dropPending)
+        if (client.fd != -1 && client.player_id >= 0
+            && client.room_id == room.id && !client.dropPending)
             queue_frame(client, frame);
     }
 }
@@ -519,14 +556,14 @@ int main()
         return 1;
 
     Sessions clients{};
-    Room room(1);
+    Rooms rooms = create_rooms();
     int nextPlayerId = 0;
     std::cout << "Listening on 127.0.0.1:9000\n";
 
     auto nextTick = Clock::now() + tickInterval;
     while (true)
     {
-        drop_pending_clients(room, clients);
+        drop_pending_clients(rooms, clients);
 
         fd_set readable;
         fd_set writable;
@@ -545,16 +582,17 @@ int main()
             break;
         }
 
-        flush_writable_clients(room, clients, writable);
-        read_ready_clients(room, nextPlayerId, clients, readable);
+        flush_writable_clients(rooms, clients, writable);
+        read_ready_clients(rooms, nextPlayerId, clients, readable);
         if (FD_ISSET(listenFd, &readable))
             accept_client(listenFd, clients);
-        
-        // 到了下一個 tick 後就更新 client 位置 
+
+        // 到了下一個 tick 後就更新 client 位置
         const auto now = Clock::now();
         if (now >= nextTick)
         {
-            update_game(room, clients);
+            for (auto& room : rooms)
+                update_game(room, clients);
             nextTick = now + tickInterval;
         }
     }

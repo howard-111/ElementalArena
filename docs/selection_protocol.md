@@ -1,7 +1,8 @@
 # 選元素階段的 Server 協定
 
-目前自動加入預設房間 1。兩位玩家到齊進入 SELECTING，雙方確認後進入 PLAYING。
-雙方確認後先初始化角色，再切換 PLAYING。Tick、移動、對戰與勝負結算尚未實作。
+Server 啟動時依玩家容量建立雙人房，目前預設有 3 間房。Client 登入時只需送暱稱，例如 `./build/arena_gui Alice`。Server 從房號最小的房間開始，將玩家加入第一間有空位且處於 WAITING 的房間。房號由 `ROOM_STATE.payload.room_id` 回報。所有房間都無法加入時，Server 回 `ROOM_FULL` 並關閉新連線。
+
+各房兩位玩家到齊後進入 SELECTING，雙方確認後初始化角色並切換 PLAYING。Server 在 PLAYING 時處理移動，並將座標快照送給該房的玩家。
 
 ## 與 Client 組員確認
 
@@ -74,8 +75,8 @@ ROOM_STATE 增加 game 欄位。WAITING／SELECTING 時為 null，初始化後�
 - 出生點按房間位置順序分左右，玩家 ID 不必為 0／1。
 - aim 是單位方向向量。HP、場地大小與出生點都是展示用暫定值。
 - first／second 保留選擇順序；冷卻秒數 Q/E/R 初始為 0，技能效果尚未實作。
-- 此階段透過 ROOM_STATE 傳初始資料，不是持續遊戲快照；尚無固定 Tick 更新。
-- TODO：確認日後是否改為獨立 GAME_START／GAME_SNAPSHOT 訊息。
+- 開局資料透過 ROOM_STATE 傳送。PLAYING 時，Server 每 50 ms 更新一次，座標變動時在該房廣播 GAME_SNAPSHOT。
+- GAME_SNAPSHOT 的 payload 含 tick 與 players；每位玩家的座標欄位為 id、x、y。
 - 為避免錯誤補位，PLAYING 中離開暫切 FINISHED，不判勝負；保留該場初始資料。
-  PLAYING／FINISHED 拒絕新玩家並回 ROOM_UNAVAILABLE 後關閉新連線。
+  PLAYING／FINISHED 的房間會被跳過，新玩家仍可加入其他有空位的 WAITING 房間。
   所有人離開後清空 Game，回 WAITING，下一場重新初始化。重賽規則待定。

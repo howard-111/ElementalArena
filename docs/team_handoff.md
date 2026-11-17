@@ -1,49 +1,66 @@
-# Elemental Arena 開發交接與後續路線
+# Elemental Arena 開發交接
 
-2026-11-08 · 供 Server 與 Client 開發者共同使用
+2026-11-18 · Phase 1 選角、雙人移動與自動分房
 
-## 接手時先做什麼
+## 目前可以做什麼
 
-Phase 0 已在 macOS 通過本機功能驗收。目前可以在同一台電腦啟動一個 Server、兩個終端 Client，驗證登入、房間名單、雙向訊息、Ping、滿房與斷線補位。Server 監聽 `127.0.0.1:9000`。完整測試結果見 [整合驗收紀錄](../tests/integration_check.md)。
+一台 Server 可以同時開三間雙人房。玩家只輸入暱稱，Server 依房號由小到大找到第一間有空位的 `WAITING` 房間。兩人到齊後進入 `SELECTING`，各選兩種不同元素並確認後進入 `PLAYING`。兩個 SFML 視窗會顯示 Server 提供的出生點及後續位置。按住 WASD 持續移動，放開最後一個方向鍵或切走視窗時會送出停止方向。
 
-組員拿到 GitHub repo 後，先從乾淨的 clone 按 [README](../README.md) 建置，跑一次 Alice、Bob、Carol 的驗收流程。請把作業系統、建置結果及遇到的問題補進整合驗收紀錄。組員的環境與首次下載依賴仍待驗證，跑通後即可完成 P0-5。
+遊玩畫面會依滑鼠位置畫出本機玩家的瞄準線。目前只有本機畫面會看到即時瞄準；Server 的角色資料只有開局方向。攻擊、碰撞、傷害、勝負和重賽仍待實作。
 
-| 路徑 | 接手重點 |
+## 建置和操作
+
+專案使用 C++17、CMake、nlohmann/json 和 POSIX TCP。SFML 3 是視窗版的選用依賴。Server 監聽 `127.0.0.1:9000`，目前在同一台電腦驗收。若舊 Server 還開著，先在它的終端按 Ctrl+C，再啟動新版本。
+
+在專案根目錄執行：
+
+```sh
+cmake -S . -B build -DARENA_WITH_SFML=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+若 CMake 在 Apple Silicon 的 Homebrew 環境找不到已安裝的 SFML，設定時加上 `-DCMAKE_PREFIX_PATH=/opt/homebrew/opt/sfml`。只需要終端版時可設定 `-DARENA_WITH_SFML=OFF`。
+
+在三個獨立終端啟動：
+
+```sh
+./build/arena_server
+./build/arena_gui Alice
+./build/arena_gui Bob
+```
+
+1. 空服時，Alice 和 Bob 會自動進第 1 房。等待時看視窗標題，內容區會顯示深色背景。兩位到齊後出現四個選角色塊。
+2. 每人在自己的視窗按兩個不同的數字，再按 Enter。按鍵是 `1` 火、`2` 水、`3` 土、`4` 風。選擇順序會保留。等待對方確認時可看視窗標題。
+3. 雙方確認後，兩邊應立即看到出生點。按住 `D` 後放開，確認兩邊看到同一位玩家向右移動並停止。試 `W+D` 再只放開 `D`，應繼續往上。切到另一個視窗時，原視窗控制的玩家應停下。
+4. 再開兩個 Client，確認進第 2 房；再開兩個應進第 3 房。第七位應收到 `ROOM_FULL`。兩房同時移動時，快照各自只列出同房玩家。
+5. 選角中有人離開，該房回到 `WAITING` 並重設留下玩家的選擇。遊玩中有人離開，該房轉成 `FINISHED`，直到兩人都離開才重新開放。按 Esc 或關窗可離開。
+
+`./build/arena_client Alice` 是終端除錯入口，支援 `signal`、`ping`、`quit` 及文字方向指令。完整選角與移動流程使用 `arena_gui`。
+
+## 從哪裡開始讀程式
+
+| 檔案 | 先看哪裡 |
 |---|---|
-| `server/src/main.cpp` | `select()` 事件迴圈、連線狀態、玩家 ID、名單廣播、非阻塞待送資料 |
-| `client/src/main.cpp` | 終端驗證工具。可參考登入與收發流程，並保留它做網路除錯 |
-| `common/` | 兩端共用的 Framing 與 Protocol。Framing 處理長度與訊息邊界，Protocol 處理 JSON 訊息 |
-| `tests/` | Framing 測試與本機驗收紀錄 |
+| [server/src/main.cpp](../server/src/main.cpp) | 從 `main()` 看 `select()` 迴圈，再看 `handle_hello()` 怎麼找房、`read_ready_clients()` 怎麼分派訊息、`update_game()` 怎麼更新並送快照。 |
+| [server/include/Server.h](../server/include/Server.h) | `ClientSession` 記錄 socket、收送緩衝區、玩家 ID、房號和最新移動方向。 |
+| [server/src/Room.cpp](../server/src/Room.cpp) | 看加入、離開和確認元素如何改變房間狀態。第二位玩家確認時建立 `Game`。 |
+| [server/src/SelectionMessages.cpp](../server/src/SelectionMessages.cpp) | 驗證兩種選角訊息，再把操作交給 `Room`。 |
+| [server/src/Game.cpp](../server/src/Game.cpp) | 建構子放置角色出生點，`advance()` 依方向更新座標、正規化斜向位移並限制場地邊界。 |
+| [client/src/main.cpp](../client/src/main.cpp) | 終端與 SFML Client 共用連線、`HELLO`、`WELCOME` 和封包送出邏輯。 |
+| [client/src/ArenaWindow.cpp](../client/src/ArenaWindow.cpp) | `apply_room_state()` 切換畫面並載入出生點，`run_arena_window()` 處理按鍵和方向，`draw_game()` 從快照畫出玩家及本機瞄準線。 |
+| [common/](../common/) | 共用封包外框和 JSON 訊息驗證。傳輸格式為 4-byte big-endian 長度，後接 1–65536 bytes UTF-8 JSON，協定版本為 `v=1`。 |
 
-目前的傳輸格式是 4-byte big-endian 內文長度，後接 1–65536 bytes 的 UTF-8 JSON。JSON 外層使用 `v`、`type` 和 `payload`，現行版本為 `1`。已實作的訊息格式見 [Phase 0 交接文件第 5 節](phase0_handoff.md)。
+### 追一次登入和移動
 
-## 分工與開發順序
+- **登入與分房。** `HELLO` 帶暱稱。Server 從小房號依序呼叫 `Room::add_player()`，成功後傳 `WELCOME` 和該房的 `ROOM_STATE`。玩家 ID 在同一個 Server 行程中遞增，Client 用 ID 查找玩家。預設 `maxPlayers = 6`，除以每房 2 人得到 3 間房，另有 2 格 TCP 連線位置供交握與拒絕回覆。
+- **選角與開局。** 視窗送 `SELECT_ELEMENTS` 和 `CONFIRM_SELECTION`。Client 依 Server 廣播的 `ROOM_STATE` 顯示確認狀態。進入 `PLAYING` 時，`ROOM_STATE.game` 會包含場地大小和兩位玩家的初始資料。
+- **方向與位置。** Client 把按鍵狀態轉成 `INPUT {dx, dy}`，方向改變時送出。Server 保存每條連線最新方向，每約 50 ms 更新各房的 `Game`。方向會持續生效，直到收到新方向，`(0, 0)` 代表停止。位置由 Server 在暫定的 `1280 × 720` 世界座標中計算，座標改變時向同房兩人送相同的 `GAME_SNAPSHOT`。Client 只更新畫面上的位置。
 
-| 負責人 | 第一個交付 | 後續責任 |
-|---|---|---|
-| Server | 在固定更新節奏下，根據兩位玩家的輸入更新位置並廣播狀態 | 房間與對局生命週期、移動與碰撞、傷害、勝負、斷線處理 |
-| Client | 建立 SFML 視窗，讀取 WASD 與滑鼠，顯示 Server 回傳的兩位玩家位置 | 選角與 HUD、技能表現、畫面平滑與斷線提示 |
-| 共同 | 定義第一版輸入與狀態訊息，對接後跑一次雙人展示 | 訊息格式、玩法與驗收、影響兩端的改動 |
+訊息欄位與選角錯誤碼見 [選角與對局協定](selection_protocol.md)。早期 TCP 和 framing 的背景資料仍可參考 [Phase 0 交接](phase0_handoff.md)。
 
-**第一個遊戲里程碑是兩位玩家能在同一張地圖看到彼此移動。** Server 決定位置，Client 傳送操作並顯示 Server 回傳的結果。建議用 `INPUT` 和 `GAME_SNAPSHOT` 作為暫定訊息名稱。開始對接前，先約定座標原點與單位、移動與瞄準的表示方式、快照最少需要哪些欄位，以及更新與傳送頻率。可以先用終端 Client 驗證快照，再接上 SFML 畫面。
+## 驗收紀錄與下一步
 
-下一個里程碑是完成一場可開始、可結束的對局。先加入碰撞、基礎攻擊、HP 和勝負，再加入選元素與技能。對局狀態可從 `WAITING → PLAYING → FINISHED` 起步，之後視需要加入選擇、倒數與重賽。
-
-玩法方向沿用 WASD 多鍵移動、斜向速度正規化、滑鼠 360° 瞄準。每人選兩個不同元素，各自提供一個主動和一個被動，組合再提供一個獨立主動。Q、E、R 是目前的操作提案。元素清單、技能效果、數值與平衡由兩人另行確認。
-
-## 多房間設計提案
-
-長期目標是**同一個 Server 能同時承載多個雙人房間**。建議把房間成員與對局資料的邊界先釐清。第一個遊戲里程碑可沿用單房；雙人移動跑通後，再用兩個房間驗證隔離。
-
-- **連線與房間分工。** 連線持有 socket、收送 buffer 和已加入的房間。房間持有兩位成員、房間狀態與該局遊戲資料。Server 根據連線身分決定訊息該送到哪一房。
-- **房間內的玩家 ID。** 每間房可各自使用 `0` 和 `1`。如果需要跨房查找玩家，使用房間識別加上房內玩家 ID，或用 Server 自己的連線身分。
-- **加入流程。** 第一版可先提供兩間預設房並讓 Client 輸入房號。房號格式、加入是否獨立成一種訊息，以及何時回傳玩家 ID，需兩人定案後才改協定。
-- **離開與滿房。** 滿房只影響目標房間。離開只更新原房的名單並釋放原房位置。固定房可以留待下一場；若採動態建房，再定空房何時清除。
-- **隔離驗收。** 同時開 A、B 兩房，各有兩位玩家。A 房玩家的名單更新、測試訊息、對局快照都只出現在 A 房。A 房滿員時，B 房仍能正常進行。
-
-## 第一次對接要一起確認的事
-
-1. **展示範圍。** 先以單房雙人移動為交付。若期末展示要求多房間，提前驗收兩間預設房，動態建房再另排。
-2. **協定與相容性。** 先在同一份協定草案定出輸入、快照、加入房間與錯誤回覆。若改動現有 `HELLO`、`WELCOME` 或版本規則，在同一個 PR 更新兩端、文件和測試。
-3. **連線環境。** 目前在同一台電腦展示。若要兩台電腦連線，另外確認 Server 綁定位址、Client 的位址與 port 參數，以及展示環境的網路設定。
-4. **合併方式。** 保持 `main` 可建置。Server 和 Client 各開功能分支，PR 附啟動方式與驗收結果。共用協定改動由兩人一起檢查。
+- macOS 已建置 `arena_server`、`arena_client` 和 `arena_gui`，CTest 的 `framing_test`、`selection_test` 均通過。
+- 本機 socket 驗收涵蓋三房隔離、兩房各自選角及移動、最小房號優先分配、補位、跳過已結束房間，以及全滿回覆。合併到 `main` 後，請從乾淨 checkout 重跑上方的雙視窗流程。
+- 下一個對接點建議做**瞄準同步**。先讓 Alice 站著轉動滑鼠，Bob 能看到 Alice 的方向變化。Client 由世界座標算出方向，Server 驗證並更新角色的 `aim`，即使座標沒變也要同步方向。這條路跑通後，再接基礎攻擊、命中、HP 和勝負。

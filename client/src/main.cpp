@@ -11,11 +11,15 @@
 #include <exception>
 #include <stdexcept>
 #include <vector>
-#include <limits>
+#include <limits>       // std::numeric_limits
 #include <sys/select.h>
 
 #include "Framing.h"
 #include "Protocol.h"
+
+#ifdef ARENA_WITH_SFML
+#include "ArenaWindow.h" // run_arena_window
+#endif
 
 bool send_frame(int fd, const std::vector<unsigned char>& frame)
 {
@@ -81,7 +85,8 @@ int receive_welcome(int fd, std::vector<unsigned char>& buffer, unsigned char (&
         throw std::runtime_error("Expected WELCOME from server");
 
     const auto& id = message.at("payload").at("player_id");
-    if (!id.is_number_integer() || (id != 0 && id != 1))
+    if (!id.is_number_integer() || id.get<double>() < 0
+        || id.get<double>() > std::numeric_limits<int>::max())
         throw std::runtime_error("Invalid player_id in WELCOME");
     return id.get<int>();
 }
@@ -236,9 +241,9 @@ void run_console(int serverFd, std::vector<unsigned char>& recv_buffer, unsigned
 
 int main(int argc, char* argv[])
 {
-    if (argc < 2)
+    if (argc != 2)
     {
-        std::cout << "usage: ./arena_client nickname";
+        std::cerr << "Usage: " << argv[0] << " nickname\n";
         return 1;
     }
 
@@ -258,8 +263,12 @@ int main(int argc, char* argv[])
     try
     {
         const int id = receive_welcome(serverFd, recv_buffer, chunk);
+#ifdef ARENA_WITH_SFML
+        run_arena_window(serverFd, id, recv_buffer);
+#else
         std::cout << "Joined as player " << id << ". Enter quit to disconnect.\n";
         run_console(serverFd, recv_buffer, chunk);
+#endif
     }
     catch (const std::exception& e)
     {

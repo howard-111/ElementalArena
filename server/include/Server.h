@@ -12,6 +12,7 @@ struct ClientSession {
     std::string nickname;
 
     int player_id = -1;                     // 只有完成 HELLO 訊息傳送的 client 才算是登入成功 並獲得 id
+    int room_id = 0;                        // 尚未加入房間時為 0
     bool closeAfterSend = false;
 
     bool dropPending = false;
