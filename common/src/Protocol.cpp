@@ -38,7 +38,8 @@ nlohmann::json parse_message(const std::string& text)
     if (type != "HELLO" && type != "WELCOME"
         && type != "ROOM_STATE" && type != "DEV_SIGNAL"
         && type != "PING" && type != "PONG"
-        && type != "LEAVE" && type != "ERROR") 
+        && type != "LEAVE" && type != "ERROR"
+        && type != "INPUT" && type != "GAME_SNAPSHOT") 
     {
         throw std::invalid_argument("Unknown message type");
     }

@@ -29,6 +29,7 @@ add_test(NAME framing_test COMMAND framing_test)
 
 # server
 add_executable(arena_server server/src/main.cpp)
+target_include_directories(arena_server PRIVATE server/include)
 target_link_libraries(arena_server PRIVATE arena_common)
 
 # client
