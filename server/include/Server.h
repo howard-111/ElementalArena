@@ -19,13 +19,9 @@ struct ClientSession {
     // 玩家的移動方向及座標 （可以斜向走 但會做 normalize 確保走的距離和沿座標軸走的距離一樣長）
     int moveX = 0;
     int moveY = 0;
-    double x = 0.0;
-    double y = 0.0;
 };
 
 enum class HelloResult {
     Joined,
     ClosingAfterSend,
 };
-
-HelloResult handle_hello(ClientSession& client, std::array<ClientSession, 3>& clients, const nlohmann::json& message);

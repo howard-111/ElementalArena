@@ -11,6 +11,7 @@
 #include <exception>
 #include <stdexcept>
 #include <vector>
+#include <limits>
 #include <sys/select.h>
 
 #include "Framing.h"
@@ -270,3 +271,4 @@ int main(int argc, char* argv[])
     close(serverFd);
     return 0;
 }
+

@@ -21,6 +21,8 @@
 #include "Framing.h"
 #include "Protocol.h"
 #include "Server.h"
+#include "Room.h"
+#include "SelectionMessages.h"
 
 bool set_nonblocking(int fd)
 {
@@ -49,77 +51,114 @@ void queue_frame(ClientSession& client, const std::vector<unsigned char>& frame)
     client.outgoing.insert(client.outgoing.end(), frame.begin(), frame.end());
 }
 
-void broadcast_room_state(std::array<ClientSession, 3>& clients)
+void broadcast_room_state(const Room& room,std::array<ClientSession, 3>& clients)
 {
     auto players = nlohmann::json::array();
 
     for (std::size_t id = 0; id < clients.size(); id++)
     {
         const auto& client = clients[id];
-        if (client.fd != -1 && client.player_id >= 0)
+        if (client.fd != -1 && client.player_id >= 0 && !client.dropPending)
         {
-            players.push_back({{"id", client.player_id}, {"nickname", client.nickname}});
+            const auto& selection = room.selections.at(client.player_id);
+            // TODO(與 Client 組員確認)：目前雙方可看到尚未確認的元素選擇。
+            players.push_back({
+                {"id", client.player_id},
+                {"nickname", client.nickname},
+                {"first", element_name(selection.first)},
+                {"second", element_name(selection.second)},
+                {"confirmed", selection.confirmed}
+            });
         }
     }
 
-    const auto message = make_message("ROOM_STATE", {{"players", players}});
+    // TODO(與 Client 組員確認)：初始化資料暫放 ROOM_STATE.game，尚未定期送快照。
+    nlohmann::json game_state = nullptr;
+    if (room.game)
+    {
+        auto game_players = nlohmann::json::array();
+        for (const auto& player : room.game->players())
+        {
+            game_players.push_back({
+                {"id", player.player_id},
+                {"position", {{"x", player.position.x}, {"y", player.position.y}}},
+                {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
+                {"hp", player.hp}, {"max_hp", player.max_hp},
+                {"first", element_name(player.first)}, {"second", element_name(player.second)},
+                {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}}
+            });
+        }
+        game_state = {
+            {"tick", room.game->tick()},
+            {"arena", {{"width", Game::width}, {"height", Game::height}}},
+            {"players", game_players}
+        };
+    }
+
+    const auto message = make_message("ROOM_STATE", {
+        {"room_id", room.id},
+        {"state", room_state_name(room.state)},
+        {"players", players},
+        {"game", game_state}
+    });
     const auto frame = encode(message.dump());
 
     for (auto& client : clients)
     {
-        if (client.fd != -1 && client.player_id >= 0)
+        if (client.fd != -1 && client.player_id >= 0 && !client.dropPending)
         {
             queue_frame(client, frame);
         }
     }
 }
 
-HelloResult handle_hello(ClientSession& client, std::array<ClientSession, 3>& clients,
+HelloResult handle_hello(Room& room, int& nextPlayerId,
+                         ClientSession& client,
+                         std::array<ClientSession, 3>& clients,
                          const nlohmann::json& message)
 {
     if (message.at("type") != "HELLO")
         throw std::runtime_error("Expected HELLO as the first message");
 
-    const std::string name = message.at("payload").at("nickname").get<std::string>();
-
+    const auto name = message.at("payload").at("nickname").get<std::string>();
     if (name.empty() || name.size() > 32)
         throw std::runtime_error("Nickname is empty or too long");
 
-    bool taken[2]{};
-    for (const auto& session: clients)
+    const bool unavailable = room.state == RoomState::PLAYING
+                          || room.state == RoomState::FINISHED;
+    if (unavailable || !room.add_player(nextPlayerId))
     {
-        if (session.player_id >= 0)
-        {
-            taken[session.player_id] = true;
-        }
-    }
-    if (taken[0] && taken[1]) // 都占滿了
-    {
-        const auto error = make_message("ERROR", {{"code", "ROOM_FULL"}, {"message", "Room is full"}});
+        const auto error = make_message("ERROR", {
+            {"code", unavailable ? "ROOM_UNAVAILABLE" : "ROOM_FULL"},
+            {"message", unavailable ? "Wait for the room to empty" : "Room is full"},
+        });
         queue_frame(client, encode(error.dump()));
         client.closeAfterSend = true;
         return HelloResult::ClosingAfterSend;
     }
 
-    client.player_id = taken[0] ? 1 : 0;
+    client.player_id = nextPlayerId++;
     client.nickname = name;
-    client.x = (client.player_id == 0) ? 25.0 : 75.0;
-    client.y = 50.0;
 
-    std::cout << "Player " << client.player_id << " joined: " << client.nickname << '\n';
+    std::cout << "Player " << client.player_id << " joined: " << name << '\n';
 
-    // 準備發送 WELCOME 訊息給 client
     const auto welcome = make_message("WELCOME", {{"player_id", client.player_id}});
-    const auto frame = encode(welcome.dump());
-
-    queue_frame(client, frame);
-    broadcast_room_state(clients);
+    queue_frame(client, encode(welcome.dump()));
+    broadcast_room_state(room, clients);
     return HelloResult::Joined;
 }
 
 namespace {
 
 using Sessions = std::array<ClientSession, 3>;
+
+bool disconnect_client(Room& room, ClientSession& client)
+{
+    const bool roomChanged = room.remove_player(client.player_id);
+    close(client.fd);
+    client = ClientSession{};
+    return roomChanged;
+}
 
 int open_listener()
 {
@@ -133,7 +172,7 @@ int open_listener()
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(9000);
-    // *目前先只接受本機端的連線 之後再改成 INADDR_ANY 使用對外的 IP address
+    // 目前先只接受本機端的連線 之後再改成 INADDR_ANY 使用對外的 IP address
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     if (bind(listenFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == -1)
@@ -160,9 +199,8 @@ int open_listener()
     return listenFd;
 }
 
-void drop_pending_clients(Sessions& clients)
+void drop_pending_clients(Room& room, Sessions& clients)
 {
-    // 如果有連線的 outgoing buffer 滿了就斷開連線
     bool roomChanged;
     do
     {
@@ -171,21 +209,14 @@ void drop_pending_clients(Sessions& clients)
         for (auto& client : clients)
         {
             if (!client.dropPending)
-            {
                 continue;
-            }
-            if (client.player_id >= 0)
-            {
-                roomChanged = true;
-            }
 
-            close(client.fd);
-            client = ClientSession{};
+            if (disconnect_client(room, client))
+                roomChanged = true;
         }
+
         if (roomChanged)
-        {
-            broadcast_room_state(clients);
-        }
+            broadcast_room_state(room, clients);
     } while (roomChanged);
 }
 
@@ -217,59 +248,60 @@ int prepare_socket_sets(int listenFd, const Sessions& clients, fd_set& readable,
     return maxFd;
 }
 
-void flush_writable_clients(Sessions& clients, fd_set& writable)
+void flush_writable_clients(Room& room, Sessions& clients, fd_set& writable)
 {
     for (auto& client : clients)
     {
         if (client.fd == -1 || !FD_ISSET(client.fd, &writable))
             continue;
 
-        const auto count = send(client.fd, client.outgoing.data(), client.outgoing.size(), 0);
+        const auto count = send(
+            client.fd, client.outgoing.data(), client.outgoing.size(), 0);
 
         if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
 
         if (count <= 0)
         {
-            close(client.fd);
-            client = ClientSession{};
-            broadcast_room_state(clients);
+            if (disconnect_client(room, client))
+                broadcast_room_state(room, clients);
             continue;
         }
 
-        client.outgoing.erase(client.outgoing.begin(), client.outgoing.begin() + count);
+        client.outgoing.erase(
+            client.outgoing.begin(), client.outgoing.begin() + count);
+
         if (client.closeAfterSend && client.outgoing.empty())
-        {
-            close(client.fd);
-            client = ClientSession{};
-        }
+            disconnect_client(room, client);
     }
 }
 
-void read_ready_clients(Sessions& clients, fd_set& readable)
+void read_ready_clients(Room& room, int& nextPlayerId,
+                        Sessions& clients, fd_set& readable)
 {
-    for (std::size_t id = 0; id < clients.size(); id++)
+    for (std::size_t id = 0; id < clients.size(); ++id)
     {
         auto& client = clients[id];
-        if (client.fd == -1 || client.dropPending || !FD_ISSET(client.fd, &readable))
+        if (client.fd == -1 || client.dropPending
+            || !FD_ISSET(client.fd, &readable))
+        {
             continue;
+        }
 
-        // 統一把每個 client 的資料讀到 chunk 中，之後再放到每個 client 獨立的 buffer
         unsigned char chunk[4096];
         const auto count = recv(client.fd, chunk, sizeof(chunk), 0);
 
-        // EAGAIN & EWOULDBLOCK 都是在說該 fd 目前沒有東西讀 但因為設定成 NONBLOCK 所以就直接 return
         if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
-        // 標準上 client 要離開是會送 LEAVE 訊息 這邊是處理直接斷線的情況
+
         if (count <= 0)
         {
             if (count < 0)
                 std::perror("recv");
-            // count 為 0 代表連線已經結束了 所以會回傳 0 而非 errno == EWOULDBLOCK 之類的
-            close(client.fd);
-            client = ClientSession{};
-            broadcast_room_state(clients);
+
+            if (disconnect_client(room, client))
+                broadcast_room_state(room, clients);
+
             std::cout << "Slot " << id << " disconnected\n";
             continue;
         }
@@ -279,61 +311,67 @@ void read_ready_clients(Sessions& clients, fd_set& readable)
         try
         {
             std::string text;
-            while (!client.dropPending && try_extract(client.buffer, text)) // pass by reference，payload 就在 text 中
+            while (!client.dropPending && try_extract(client.buffer, text))
             {
                 const auto message = parse_message(text);
+                const auto& type = message.at("type");
 
-                // 驗證 client 送來的訊息 如果是第一次送的話要是 HELLO 並傳送 nickname 給 server 紀錄
-                // 不是第一次的話就要送別的
                 if (client.player_id < 0)
                 {
-                    if (handle_hello(client, clients, message) == HelloResult::ClosingAfterSend)
+                    if (handle_hello(room, nextPlayerId, client, clients, message)
+                        == HelloResult::ClosingAfterSend)
+                    {
                         break;
+                    }
                 }
-                else if (message.at("type") == "HELLO") // 不是第一次但還送 HELLO
+                else if (type == "HELLO")
                 {
                     throw std::runtime_error("Expected message other than HELLO");
                 }
-                // 其他類型的訊息處理
-                // player 間的訊息交流由 server 集中處理 (DEV_SIGNAL)
-                else if (message.at("type") == "DEV_SIGNAL")
+                else if (type == "SELECT_ELEMENTS" || type == "CONFIRM_SELECTION")
                 {
-                    const auto text = message.at("payload").at("message").get<std::string>();
-                    if (text.size() > 256)
-                    {
-                        throw std::runtime_error("DEV_SIGNAL exceeds 256 bytes");
-                    }
+                    const auto error =
+                        handle_selection_message(room, client.player_id, message);
 
-                    const auto forwarded = make_message("DEV_SIGNAL", {{"from_player_id", client.player_id}, {"message", text}});
+                    if (error)
+                        queue_frame(client, encode(error->dump()));
+                    else
+                        broadcast_room_state(room, clients);
+                }
+                else if (type == "DEV_SIGNAL")
+                {
+                    const auto signal =
+                        message.at("payload").at("message").get<std::string>();
+                    if (signal.size() > 256)
+                        throw std::runtime_error("DEV_SIGNAL exceeds 256 bytes");
+
+                    const auto forwarded = make_message("DEV_SIGNAL", {
+                        {"from_player_id", client.player_id},
+                        {"message", signal},
+                    });
                     const auto frame = encode(forwarded.dump());
 
-                    for (std::size_t other = 0; other < clients.size(); other++)
+                    for (std::size_t other = 0; other < clients.size(); ++other)
                     {
                         auto& recipient = clients[other];
-
                         if (other != id && recipient.fd != -1 && recipient.player_id >= 0)
-                        {
                             queue_frame(recipient, frame);
-                        }
                     }
                 }
-                // PING 由 client 丟來的要 PONG 回去
-                else if (message.at("type") == "PING")
+                else if (type == "PING")
                 {
                     const auto& nonce = message.at("payload").at("nonce");
-
-                    if (!nonce.is_number_integer() || nonce < 0) // 可以直接用 json 物件和 c++ 中對應型別的變數作比較，會觸發 operator overload
-                    {
+                    if (!nonce.is_number_integer() || nonce < 0)
                         throw std::runtime_error("PING nonce must be a nonnegative integer");
-                    }
 
                     const auto pong = make_message("PONG", {{"nonce", nonce}});
-                    const auto frame = encode(pong.dump());
-                    queue_frame(client, frame);
+                    queue_frame(client, encode(pong.dump()));
                 }
-                // 處理玩家的 INPUT 訊息
-                else if (message.at("type") == "INPUT")
+                else if (type == "INPUT")
                 {
+                    if (room.state != RoomState::PLAYING)
+                        continue;
+
                     const auto& payload = message.at("payload");
                     const auto& dx = payload.at("dx");
                     const auto& dy = payload.at("dy");
@@ -349,12 +387,11 @@ void read_ready_clients(Sessions& clients, fd_set& readable)
                     client.moveX = static_cast<int>(x);
                     client.moveY = static_cast<int>(y);
                 }
-                // 處理 client 離開的情況，要讓房間內的另一個人知道
-                else if (message.at("type") == "LEAVE")
+                else if (type == "LEAVE")
                 {
-                    close(client.fd);
-                    client = ClientSession{};
-                    broadcast_room_state(clients);
+                    if (disconnect_client(room, client))
+                        broadcast_room_state(room, clients);
+
                     std::cout << "Slot " << id << " disconnected\n";
                     break;
                 }
@@ -363,9 +400,8 @@ void read_ready_clients(Sessions& clients, fd_set& readable)
         catch (const std::exception& error)
         {
             std::cerr << "Slot " << id << ": " << error.what() << '\n';
-            close(client.fd);
-            client = ClientSession{};
-            broadcast_room_state(clients);
+            if (disconnect_client(room, client))
+                broadcast_room_state(room, clients);
         }
     }
 }
@@ -418,64 +454,56 @@ void close_clients(const Sessions& clients)
 using Clock = std::chrono::steady_clock;
 constexpr auto tickInterval = std::chrono::milliseconds(50);
 
-void update_game(Sessions& clients)
+void update_game(Room& room, Sessions& clients)
 {
-    constexpr double step = 1.0; // 一個 tick 若有移動的話 固定就是移動一單位
-    constexpr double arenaSize = 100.0;
-
-    // 確保有兩個玩家在場上
-    int playerCount = 0;
-    for (const auto& client : clients)
-    {
-        if (client.player_id >= 0 && !client.dropPending)
-            playerCount++;
-    }
-
-    if (playerCount != 2)
-    {
-        for (auto& client : clients)
-        {
-            client.moveX = 0;
-            client.moveY = 0;
-        }
+    if (room.state != RoomState::PLAYING || !room.game)
         return;
+
+    auto& game = *room.game;
+    std::array<Vec2, 2> directions{};
+
+    for (std::size_t i = 0; i < game.players().size(); ++i)
+    {
+        const int playerId = game.players()[i].player_id;
+        const auto session = std::find_if(
+            clients.begin(), clients.end(),
+            [playerId](const ClientSession& client) 
+            {
+                return client.fd != -1 && !client.dropPending
+                    && client.player_id == playerId;
+            });
+
+        if (session == clients.end())
+            return;
+
+        directions[i] = {
+            static_cast<float>(session->moveX),
+            static_cast<float>(session->moveY),
+        };
     }
+
+    if (!game.advance(directions))
+        return;
 
     auto players = nlohmann::json::array();
-    bool moved = false;
-    for (auto& client : clients)
+    for (const auto& player : game.players())
     {
-        if (client.player_id < 0 || client.dropPending)
-            continue;
-
-        const double length = std::hypot(client.moveX, client.moveY); // 計算移動距離
-        if (length > 0.0)
-        {
-            const double nextX = std::clamp( // 用 clamp 來避免玩家跑出邊界
-                client.x + step * client.moveX / length, 0.0, arenaSize);
-            const double nextY = std::clamp(
-                client.y + step * client.moveY / length, 0.0, arenaSize);
-
-            moved = moved || nextX != client.x || nextY != client.y;
-            client.x = nextX;
-            client.y = nextY;
-        }
-
         players.push_back({
-            {"id", client.player_id},
-            {"x", client.x},
-            {"y", client.y},
+            {"id", player.player_id},
+            {"x", player.position.x},
+            {"y", player.position.y},
         });
     }
 
-    if (!moved)
-        return;
-
-    const auto snapshot = make_message("GAME_SNAPSHOT", {{"players", players}});
+    const auto snapshot = make_message("GAME_SNAPSHOT", {
+        {"tick", game.tick()},
+        {"players", players},
+    });
     const auto frame = encode(snapshot.dump());
+
     for (auto& client : clients)
     {
-        if (client.player_id >= 0 && !client.dropPending)
+        if (client.fd != -1 && client.player_id >= 0 && !client.dropPending)
             queue_frame(client, frame);
     }
 }
@@ -491,17 +519,19 @@ int main()
         return 1;
 
     Sessions clients{};
+    Room room(1);
+    int nextPlayerId = 0;
     std::cout << "Listening on 127.0.0.1:9000\n";
 
     auto nextTick = Clock::now() + tickInterval;
     while (true)
     {
-        drop_pending_clients(clients);
+        drop_pending_clients(room, clients);
 
         fd_set readable;
         fd_set writable;
         const int maxFd = prepare_socket_sets(listenFd, clients, readable, writable);
-        
+
         const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(nextTick - Clock::now());
         timeval timeout{};
         if (remaining.count() > 0)
@@ -515,8 +545,8 @@ int main()
             break;
         }
 
-        flush_writable_clients(clients, writable);
-        read_ready_clients(clients, readable);
+        flush_writable_clients(room, clients, writable);
+        read_ready_clients(room, nextPlayerId, clients, readable);
         if (FD_ISSET(listenFd, &readable))
             accept_client(listenFd, clients);
         
@@ -524,7 +554,7 @@ int main()
         const auto now = Clock::now();
         if (now >= nextTick)
         {
-            update_game(clients);
+            update_game(room, clients);
             nextTick = now + tickInterval;
         }
     }
