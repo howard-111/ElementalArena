@@ -11,9 +11,10 @@ enum class RoomState {
     FINISHED
 };
 struct PlayerSelection{
-    Element first=Element::NONE;
-    Element second=Element::NONE;
-    bool confirmed=false;
+    Element first  = Element::NONE;
+    Element second = Element::NONE;
+    bool confirmed = false;
+    bool rematchReady = false;
 };
 struct Room {
     int id;
@@ -29,6 +30,8 @@ struct Room {
     bool remove_player(int player_id);
     bool select_elements(int player_id, Element first, Element second);
     bool confirm_selection(int player_id);
+    bool can_rematch() const;
+    bool request_rematch(int player_id);
     std::unordered_map<int, PlayerSelection> selections;
 };
 

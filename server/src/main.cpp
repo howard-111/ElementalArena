@@ -14,9 +14,10 @@
 #include <fcntl.h>      // 設定 socket 為 nonblocking
 #include <sys/select.h> // select()
 #include <csignal>      // 處理 SIGPIPE
-#include <algorithm>    // clamp
+#include <algorithm>    // find_if, max
 #include <chrono>       // steady_clock、milliseconds、microseconds
-#include <cmath>        // hypot
+#include <cmath>        // abs, isfinite, hypot
+#include <optional>     // std::optional
 
 #include "Framing.h"
 #include "Protocol.h"
@@ -88,15 +89,16 @@ void broadcast_room_state(const Room& room, Sessions& clients)
                 {"nickname", client.nickname},
                 {"first", element_name(selection.first)},
                 {"second", element_name(selection.second)},
-                {"confirmed", selection.confirmed}
+                {"confirmed", selection.confirmed},
+                {"rematch_ready", selection.rematchReady}
             });
         }
     }
 
-    // TODO(與 Client 組員確認)：初始化資料暫放 ROOM_STATE.game，尚未定期送快照。
     nlohmann::json game_state = nullptr;
     if (room.game)
     {
+        const auto winner = room.game->winner();
         auto game_players = nlohmann::json::array();
         for (const auto& player : room.game->players())
         {
@@ -111,14 +113,24 @@ void broadcast_room_state(const Room& room, Sessions& clients)
         }
         game_state = {
             {"tick", room.game->tick()},
-            {"arena", {{"width", Game::width}, {"height", Game::height}}},
-            {"players", game_players}
+            {"arena", {
+                {"width", Game::width},
+                {"height", Game::height},
+                {"player_radius", Game::player_radius},
+                {"projectile_radius", Game::projectile_radius},
+                {"fireball_radius", Game::fireball_radius},
+            }},
+            {"players", game_players},
+            {"combat_ended", room.game->finished()},
+            {"winner_id", winner ? nlohmann::json(*winner)
+                                               : nlohmann::json(nullptr)},
         };
     }
 
     const auto message = make_message("ROOM_STATE", {
         {"room_id", room.id},
         {"state", room_state_name(room.state)},
+        {"rematch_available", room.can_rematch()},
         {"players", players},
         {"game", game_state}
     });
@@ -310,6 +322,29 @@ void flush_writable_clients(Rooms& rooms, Sessions& clients, fd_set& writable)
     }
 }
 
+Vec2 read_aim(const nlohmann::json& aim)
+{
+    const auto& aimX = aim.at("x");
+    const auto& aimY = aim.at("y");
+    if (!aimX.is_number() || !aimY.is_number())
+        throw std::runtime_error("Aim components must be numbers");
+
+    const double ax = aimX.get<double>();
+    const double ay = aimY.get<double>();
+    if (!std::isfinite(ax) || !std::isfinite(ay))
+        throw std::runtime_error("Aim must be finite");
+
+    const double scale = std::max(std::abs(ax), std::abs(ay));
+    if (scale == 0.0)
+        throw std::runtime_error("Aim must be nonzero");
+
+    const double length = std::hypot(ax / scale, ay / scale);
+    return Vec2{
+        static_cast<float>((ax / scale) / length),
+        static_cast<float>((ay / scale) / length),
+    };
+}
+
 void read_ready_clients(Rooms& rooms, int& nextPlayerId,
                         Sessions& clients, fd_set& readable)
 {
@@ -423,8 +458,60 @@ void read_ready_clients(Rooms& rooms, int& nextPlayerId,
                     if (x < -1.0 || x > 1.0 || y < -1.0 || y > 1.0)
                         throw std::runtime_error("INPUT dx and dy must be between -1 and 1");
 
+                    if (payload.contains("aim"))
+                    {
+                        const auto& aim = payload.at("aim");
+                        client.aim = read_aim(aim);
+                    }
+
                     client.moveX = static_cast<int>(x);
                     client.moveY = static_cast<int>(y);
+                }
+                else if (type == "FIRE" && room.state == RoomState::PLAYING)
+                {
+                    const auto shot = read_aim(message.at("payload").at("aim"));
+                    if (!client.pendingShot)
+                        client.pendingShot = shot;
+                }
+                else if (type == "CAST_SKILL" && room.state == RoomState::PLAYING)
+                {
+                    const auto& payload = message.at("payload");
+                    const auto& slot = payload.at("slot");
+                    if (slot != "Q" && slot != "E" && slot != "R")
+                        throw std::runtime_error("CAST_SKILL slot must be Q, E, or R");
+                    const auto direction = read_aim(payload.at("aim"));
+                    const std::size_t index = slot == "Q" ? 0 : (slot == "E" ? 1 : 2);
+                    auto& pending = client.pendingCasts[index];
+                    if (!pending)
+                        pending = direction;
+                }
+                else if (type == "REMATCH")
+                {
+                    const bool empty = message.at("payload").empty();
+                    if (!empty || !room.request_rematch(client.player_id))
+                    {
+                        const auto error = make_message("ERROR", {
+                            {"code", empty ? "INVALID_STATE" : "INVALID_PAYLOAD"},
+                            {"message", empty ? "Rematch is unavailable" : "REMATCH payload must be empty"},
+                        });
+                        queue_frame(client, encode(error.dump()));
+                        continue;
+                    }
+
+                    if (room.state == RoomState::SELECTING)
+                    {
+                        for (auto& session : clients)
+                        {
+                            if (session.room_id != room.id)
+                                continue;
+                            session.moveX = 0;
+                            session.moveY = 0;
+                            session.aim.reset();
+                            session.pendingShot.reset();
+                            session.pendingCasts = {};
+                        }
+                    }
+                    broadcast_room_state(room, clients);
                 }
                 else if (type == "LEAVE")
                 {
@@ -497,6 +584,9 @@ void update_game(Room& room, Sessions& clients)
 
     auto& game = *room.game;
     std::array<Vec2, 2> directions{};
+    std::array<std::optional<Vec2>, 2> aims{};
+    std::array<std::optional<Vec2>, 2> shots{};
+    std::array<SkillDirections, 2> casts{};
 
     for (std::size_t i = 0; i < game.players().size(); ++i)
     {
@@ -516,9 +606,14 @@ void update_game(Room& room, Sessions& clients)
             static_cast<float>(session->moveX),
             static_cast<float>(session->moveY),
         };
+        aims[i] = session->aim;
+        shots[i] = session->pendingShot;
+        session->pendingShot.reset();
+        casts[i] = session->pendingCasts;
+        session->pendingCasts = {};
     }
 
-    if (!game.advance(directions))
+    if (!game.advance(directions, aims, shots, casts))
         return;
 
     auto players = nlohmann::json::array();
@@ -528,12 +623,39 @@ void update_game(Room& room, Sessions& clients)
             {"id", player.player_id},
             {"x", player.position.x},
             {"y", player.position.y},
+            {"hp", player.hp},
+            {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}},
+            {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
         });
+    }
+
+    auto projectiles = nlohmann::json::array();
+    for (const auto& projectile : game.projectiles())
+    {
+        const auto element = projectile.element;
+        const char* kind = "ELEMENTAL";
+        if (projectile.secondElement != Element::NONE)
+            kind = "COMBO";
+        else if (element == Element::NONE)
+            kind = "BASIC";
+        else if (element == Element::FIRE)
+            kind = "FIREBALL";
+
+        nlohmann::json snapshotProjectile{
+            {"x", projectile.position.x},
+            {"y", projectile.position.y},
+            {"kind", kind},
+            {"element", element_name(element)},
+        };
+        if (projectile.secondElement != Element::NONE)
+            snapshotProjectile["second_element"] = element_name(projectile.secondElement);
+        projectiles.push_back(snapshotProjectile);
     }
 
     const auto snapshot = make_message("GAME_SNAPSHOT", {
         {"tick", game.tick()},
         {"players", players},
+        {"projectiles", projectiles},
     });
     const auto frame = encode(snapshot.dump());
 
@@ -542,6 +664,12 @@ void update_game(Room& room, Sessions& clients)
         if (client.fd != -1 && client.player_id >= 0
             && client.room_id == room.id && !client.dropPending)
             queue_frame(client, frame);
+    }
+
+    if (game.finished())
+    {
+        room.state = RoomState::FINISHED;
+        broadcast_room_state(room, clients);
     }
 }
 

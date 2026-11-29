@@ -159,3 +159,28 @@ bool Room::confirm_selection(int player_id)
     return true;
 }
 
+bool Room::can_rematch() const
+{
+    return state == RoomState::FINISHED && game && game->finished()
+        && member[0] >= 0 && member[1] >= 0;
+}
+
+bool Room::request_rematch(int player_id)
+{
+    if (!can_rematch())
+        return false;
+
+    const auto player = selections.find(player_id);
+    if (player == selections.end())
+        return false;
+
+    player->second.rematchReady = true;
+    if (!selections.at(member[0]).rematchReady || !selections.at(member[1]).rematchReady)
+        return true;
+
+    for (const int id : member)
+        selections.at(id) = PlayerSelection{};
+    game.reset();
+    state = RoomState::SELECTING;
+    return true;
+}

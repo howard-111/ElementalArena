@@ -1,4 +1,6 @@
 #pragma once
+#include "Game.h" // Vec2
+#include <optional> // std::optional
 #include <array> // std::array
 #include <vector>
 #include <string>
@@ -20,6 +22,9 @@ struct ClientSession {
     // 玩家的移動方向及座標 （可以斜向走 但會做 normalize 確保走的距離和沿座標軸走的距離一樣長）
     int moveX = 0;
     int moveY = 0;
+    std::optional<Vec2> aim;
+    std::optional<Vec2> pendingShot;
+    SkillDirections pendingCasts{};
 };
 
 enum class HelloResult {
