@@ -4,14 +4,15 @@
 #include "Protocol.h" // make_message, parse_message
 
 #include <SFML/Graphics.hpp> // RenderWindow, shapes, view, events, mouse
-#include <algorithm> // std::clamp, std::find
+#include <algorithm> // std::clamp, std::find, std::max, std::min
 #include <vector> // std::vector
 #include <array> // std::array
 #include <cerrno> // errno, EINTR, EAGAIN, EWOULDBLOCK
-#include <cmath> // std::hypot
+#include <cmath> // std::atan2, std::cos, std::hypot, std::sin
 #include <filesystem> // std::filesystem::exists
 #include <system_error> // std::error_code
 #include <map> // std::map
+#include <set> // std::set
 #include <optional> // std::optional
 #include <stdexcept> // std::runtime_error
 #include <string> // std::string
@@ -62,6 +63,41 @@ struct RenderedProjectile {
     std::optional<sf::Color> outline;
 };
 
+struct VisibleSteam {
+    sf::Vector2f position;
+    float radius;
+};
+
+struct VisibleFireWave {
+    sf::Vector2f origin;
+    sf::Vector2f direction;
+    float radius;
+    float halfAngle;
+    float thickness;
+};
+
+struct VisibleMeteor {
+    sf::Vector2f position;
+    float radius;
+    unsigned impactIn;
+    unsigned burnAge;
+};
+
+struct VisibleSandWall {
+    sf::Vector2f apex;
+    sf::Vector2f normal;
+    float width;
+    float thickness;
+    float radius;
+    float halfAngle;
+};
+
+struct VisibleEarthSpike {
+    sf::Vector2f position;
+    float radius;
+    unsigned impactIn;
+};
+
 struct ArenaState {
     std::string phase = "WAITING";
     std::string error;
@@ -85,8 +121,16 @@ struct ArenaState {
     std::map<int, int> hp;
     std::map<int, int> maxHp;
     std::vector<RenderedProjectile> projectiles;
+    std::vector<VisibleSteam> steamClouds;
+    std::vector<VisibleFireWave> fireWaves;
+    std::vector<VisibleMeteor> meteors;
+    std::vector<VisibleSandWall> sandWalls;
+    std::vector<VisibleEarthSpike> earthSpikes;
+    bool visionObscured = false;
+    unsigned mudSlowTicks = 0;
     std::map<int, sf::Vector2f> positions;
     std::map<int, sf::Vector2f> aims;
+    std::set<int> surfingPlayers;
 };
 
 struct MovementKeys {
@@ -159,11 +203,19 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
     state.hp.clear();
     state.maxHp.clear();
     state.projectiles.clear();
+    state.steamClouds.clear();
+    state.fireWaves.clear();
+    state.meteors.clear();
+    state.sandWalls.clear();
+    state.earthSpikes.clear();
+    state.visionObscured = false;
+    state.mudSlowTicks = 0;
     state.skillElements = {};
     state.skillCooldowns = {};
     state.combatEnded = false;
     state.winner.reset();
     state.aims.clear();
+    state.surfingPlayers.clear();
     const auto& game = payload.at("game");
     if (game.is_null())
         return;
@@ -182,13 +234,41 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
     {
         const auto& position = player.at("position");
         const int id = player.at("id").get<int>();
+        if (player.value("surfing", false))
+            state.surfingPlayers.insert(id);
         state.hp[id] = player.at("hp").get<int>();
         state.maxHp[id] = player.at("max_hp").get<int>();
         if (id == localId)
         {
             const auto first = player.at("first").get<std::string>();
             const auto second = player.at("second").get<std::string>();
-            state.skillElements = {first, second, first + "+" + second};
+            const bool steam = (first == "FIRE" && second == "WATER")
+                || (first == "WATER" && second == "FIRE");
+            const bool fireWind = (first == "FIRE" && second == "WIND")
+                || (first == "WIND" && second == "FIRE");
+            const bool fireEarth = (first == "FIRE" && second == "EARTH")
+                || (first == "EARTH" && second == "FIRE");
+            const bool surf = (first == "WATER" && second == "WIND")
+                || (first == "WIND" && second == "WATER");
+            const bool mud = (first == "WATER" && second == "EARTH")
+                || (first == "EARTH" && second == "WATER");
+            state.mudSlowTicks = player.value("mud_slow_ticks", 0u);
+            const bool sandWall = (first == "EARTH" && second == "WIND")
+                || (first == "WIND" && second == "EARTH");
+            std::string comboName = first + "+" + second;
+            if (steam)
+                comboName = "STEAM";
+            else if (fireWind)
+                comboName = "FIRE WAVE";
+            else if (fireEarth)
+                comboName = "METEOR";
+            else if (surf)
+                comboName = "SURF";
+            else if (mud)
+                comboName = "MUD FIELD";
+            else if (sandWall)
+                comboName = "SAND WALL";
+            state.skillElements = {first, second, comboName};
         }
         state.positions[id] = {position.at("x").get<float>(), position.at("y").get<float>()};
         const auto& aim = player.at("aim");
@@ -219,10 +299,76 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
             apply_room_state(state, payload, localId);
         else if (type == "GAME_SNAPSHOT" && state.phase == "PLAYING")
         {
+            state.visionObscured = payload.value("vision_obscured", false);
+            state.earthSpikes.clear();
+            if (payload.contains("earth_spikes"))
+            {
+                for (const auto& spike : payload.at("earth_spikes"))
+                    state.earthSpikes.push_back({
+                        {spike.at("x").get<float>(), spike.at("y").get<float>()},
+                        spike.at("radius").get<float>(),
+                        spike.at("impact_in").get<unsigned>(),
+                    });
+            }
+            state.sandWalls.clear();
+            if (payload.contains("sand_walls"))
+            {
+                for (const auto& wall : payload.at("sand_walls"))
+                {
+                    const auto& normal = wall.at("normal");
+                    state.sandWalls.push_back({
+                        {wall.at("x").get<float>(), wall.at("y").get<float>()},
+                        {normal.at("x").get<float>(), normal.at("y").get<float>()},
+                        wall.at("width").get<float>(), wall.at("thickness").get<float>(),
+                        wall.value("radius", 0.f), wall.value("half_angle", 0.f),
+                    });
+                }
+            }
+            state.fireWaves.clear();
+            if (payload.contains("fire_waves"))
+            {
+                for (const auto& wave : payload.at("fire_waves"))
+                {
+                    const auto& aim = wave.at("aim");
+                    state.fireWaves.push_back({
+                        {wave.at("x").get<float>(), wave.at("y").get<float>()},
+                        {aim.at("x").get<float>(), aim.at("y").get<float>()},
+                        wave.at("radius").get<float>(),
+                        wave.at("half_angle").get<float>(),
+                        wave.at("thickness").get<float>(),
+                    });
+                }
+            }
+            state.positions.clear();
+            state.surfingPlayers.clear();
+            state.mudSlowTicks = 0;
+            state.meteors.clear();
+            if (payload.contains("meteor_zones"))
+            {
+                for (const auto& zone : payload.at("meteor_zones"))
+                    state.meteors.push_back({
+                        {zone.at("x").get<float>(), zone.at("y").get<float>()},
+                        zone.at("radius").get<float>(),
+                        zone.at("impact_in").get<unsigned>(),
+                        zone.at("burn_age").get<unsigned>(),
+                    });
+            }
+            state.steamClouds.clear();
+            if (payload.contains("steam_clouds"))
+            {
+                for (const auto& cloud : payload.at("steam_clouds"))
+                    state.steamClouds.push_back({
+                        {cloud.at("x").get<float>(), cloud.at("y").get<float>()},
+                        cloud.at("radius").get<float>(),
+                    });
+            }
+
             for (const auto& player : payload.at("players"))
             {
                 const int id = player.at("id").get<int>();
                 state.positions[id] = {player.at("x").get<float>(), player.at("y").get<float>()};
+                if (id == localId)
+                    state.mudSlowTicks = player.value("mud_slow_ticks", 0u);
                 if (id == localId && player.contains("cooldowns"))
                 {
                     const auto& cooldowns = player.at("cooldowns");
@@ -230,6 +376,8 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                                             cooldowns.at("e").get<float>(),
                                             cooldowns.value("r", 0.f)};
                 }
+                if (player.value("surfing", false))
+                    state.surfingPlayers.insert(id);
                 if (player.contains("hp"))
                     state.hp[id] = player.at("hp").get<int>();
                 if (player.contains("aim"))
@@ -347,6 +495,12 @@ void handle_selection_click(int fd, ArenaState& state, const SelectionLayout& la
         confirm_selection(fd, state);
 }
 
+std::string skill_label(const ArenaState& state, std::size_t slot)
+{
+    const auto& element = state.skillElements[slot];
+    return slot < 2 && element == "EARTH" ? "EARTH SPIKE" : element;
+}
+
 std::string window_title(const ArenaState& state, int localId)
 {
     const auto label = "Elemental Arena | Room " + std::to_string(state.roomId) + " | ";
@@ -354,15 +508,20 @@ std::string window_title(const ArenaState& state, int localId)
         return label + state.error;
     if (state.phase == "PLAYING")
     {
-        std::string title = label + "WASD | LMB fire | F3";
+        const bool surfing = state.surfingPlayers.count(localId) > 0;
+        std::string title = label + (surfing ? "Mouse to steer | LMB fire | F3" : "WASD | LMB fire | F3");
         constexpr std::array<const char*, 3> skillLabels{" | Q ", " | E ", " | R "};
         for (std::size_t slot = 0; slot < state.skillElements.size(); ++slot)
         {
             title += skillLabels[slot];
-            title += state.skillElements[slot];
-            if (state.skillCooldowns[slot] > 0.f)
+            title += skill_label(state, slot);
+            if (surfing && slot == 2)
+                title += " (active)";
+            else if (state.skillCooldowns[slot] > 0.f)
                 title += " (" + std::to_string(static_cast<int>(std::ceil(state.skillCooldowns[slot]))) + "s)";
         }
+        if (state.mudSlowTicks > 0)
+            title += " | Slowed";
         return title;
     }
     if (state.phase == "FINISHED")
@@ -388,10 +547,10 @@ std::string window_title(const ArenaState& state, int localId)
     return title;
 }
 
-sf::View arena_view(const ArenaState& state, sf::Vector2u windowSize)
+sf::View player_view(sf::Vector2f position, sf::Vector2u windowSize)
 {
-    const sf::Vector2f size = state.arenaSize + sf::Vector2f{48.f, 48.f};
-    sf::View view(sf::FloatRect({-24.f, -24.f}, size));
+    constexpr sf::Vector2f size{640.f, 400.f};
+    sf::View view(position, size);
     const sf::Vector2f window{windowSize};
     const float availableHeight = window.y - hudHeight;
     const float scale = std::min(window.x / size.x, availableHeight / size.y);
@@ -403,14 +562,12 @@ sf::View arena_view(const ArenaState& state, sf::Vector2u windowSize)
 }
 
 std::optional<sf::Vector2f> mouse_aim(const sf::RenderWindow& window,
-                                     const ArenaState& state, int localId, sf::Vector2i pixel)
+                                     const std::optional<sf::View>& view, sf::Vector2i pixel)
 {
-    const auto player = state.positions.find(localId);
-    if (!window.hasFocus() || player == state.positions.end())
+    if (!window.hasFocus() || !view)
         return std::nullopt;
 
-    const auto mouse = window.mapPixelToCoords(pixel, arena_view(state, window.getSize()));
-    const auto offset = mouse - player->second;
+    const auto offset = window.mapPixelToCoords(pixel, *view) - view->getCenter();
     const float length = std::hypot(offset.x, offset.y);
     if (length == 0.f)
         return std::nullopt;
@@ -418,14 +575,236 @@ std::optional<sf::Vector2f> mouse_aim(const sf::RenderWindow& window,
     return offset / length;
 }
 
-void draw_game(sf::RenderWindow& window, const ArenaState& state, int localId,
-               const std::optional<sf::Vector2f>& localAim, bool showHitboxes)
+void draw_fire_wave(sf::RenderTarget& window, const VisibleFireWave& wave)
 {
-    window.setView(arena_view(state, window.getSize()));
+    constexpr std::size_t segments = 36;
+    const float angle = std::atan2(wave.direction.y, wave.direction.x);
+    const float inner = std::max(0.f, wave.radius - wave.thickness);
+    sf::VertexArray strip(sf::PrimitiveType::TriangleStrip, 2 * (segments + 1));
+    for (std::size_t i = 0; i <= segments; ++i)
+    {
+        const float fraction = static_cast<float>(i) / segments;
+        const float arcAngle = angle + (2.f * fraction - 1.f) * wave.halfAngle;
+        const sf::Vector2f offset{std::cos(arcAngle), std::sin(arcAngle)};
+        strip[2 * i] = {wave.origin + offset * inner, sf::Color(238, 69, 43, 76)};
+        strip[2 * i + 1] = {wave.origin + offset * wave.radius, sf::Color(255, 208, 116)};
+    }
+    window.draw(strip);
+}
+
+void draw_meteor(sf::RenderTarget& window, const VisibleMeteor& meteor)
+{
+    const bool warning = meteor.impactIn > 0;
+    const bool justLanded = !warning && meteor.burnAge < 4;
+    sf::CircleShape area(meteor.radius, 64);
+    area.setOrigin({meteor.radius, meteor.radius});
+    area.setPosition(meteor.position);
+    area.setOutlineThickness(-3.f);
+    area.setOutlineColor(sf::Color(255, 85, 77, 240));
+    if (warning)
+        area.setFillColor(sf::Color(220, 66, 52, 42));
+    else
+        area.setFillColor(justLanded ? sf::Color(255, 185, 91, 163) : sf::Color(238, 87, 42, 103));
+    window.draw(area);
+
+    if (warning)
+    {
+        constexpr float warningTicks = 20.f;
+        const float progress = std::clamp(1.f - meteor.impactIn / warningTicks, 0.f, 1.f);
+        const float radius = meteor.radius * progress;
+        sf::CircleShape countdown(radius, 64);
+        countdown.setOrigin({radius, radius});
+        countdown.setPosition(meteor.position);
+        countdown.setFillColor(sf::Color(255, 91, 74, 40));
+        countdown.setOutlineColor(sf::Color(255, 135, 108));
+        countdown.setOutlineThickness(-std::min(3.f, radius));
+        window.draw(countdown);
+    }
+}
+
+void draw_surf(sf::RenderTarget& window, sf::Vector2f position,
+               sf::Vector2f direction, float playerRadius)
+{
+    const auto ahead = position + direction * (playerRadius * 0.5f);
+    const sf::Vector2f side{-direction.y, direction.x};
+    const std::array<sf::Vertex, 3> tail{
+        sf::Vertex{position - direction * (playerRadius * 4.5f), sf::Color(40, 160, 215, 0)},
+        sf::Vertex{ahead + side * (playerRadius * 1.5f), sf::Color(68, 184, 237, 130)},
+        sf::Vertex{ahead - side * (playerRadius * 1.5f), sf::Color(68, 184, 237, 130)},
+    };
+    window.draw(tail.data(), tail.size(), sf::PrimitiveType::Triangles);
+
+    constexpr std::size_t segments = 28;
+    const float aimAngle = std::atan2(direction.y, direction.x);
+    sf::VertexArray membrane(sf::PrimitiveType::TriangleStrip, 2 * (segments + 1));
+    for (std::size_t i = 0; i <= segments; ++i)
+    {
+        const float angle = aimAngle + (2.f * i / segments - 1.f) * 1.55f;
+        const sf::Vector2f offset{std::cos(angle), std::sin(angle)};
+        membrane[2 * i] = {ahead + offset * (playerRadius * 1.05f), sf::Color(64, 181, 230, 75)};
+        membrane[2 * i + 1] = {ahead + offset * (playerRadius * 1.55f), sf::Color(176, 244, 255)};
+    }
+    window.draw(membrane);
+}
+
+void draw_sand_wall(sf::RenderTarget& window, const VisibleSandWall& wall)
+{
+    const sf::Color inside(173, 109, 67, 177);
+    const sf::Color crest(248, 214, 145);
+    const float halfThickness = wall.thickness / 2.f;
+
+    if (wall.radius <= 0.f)
+    {
+        const sf::Vector2f side{-wall.normal.y, wall.normal.x};
+        const auto across = side * (wall.width / 2.f);
+        const auto depth = wall.normal * halfThickness;
+        const std::array<sf::Vertex, 4> flat{
+            sf::Vertex{wall.apex - across - depth, inside},
+            sf::Vertex{wall.apex - across + depth, crest},
+            sf::Vertex{wall.apex + across - depth, inside},
+            sf::Vertex{wall.apex + across + depth, crest},
+        };
+        window.draw(flat.data(), flat.size(), sf::PrimitiveType::TriangleStrip);
+        return;
+    }
+
+    constexpr std::size_t segments = 48;
+    const float angle = std::atan2(wall.normal.y, wall.normal.x);
+    const auto origin = wall.apex - wall.normal * wall.radius;
+    sf::VertexArray strip(sf::PrimitiveType::TriangleStrip, 2 * (segments + 1));
+    for (std::size_t i = 0; i <= segments; ++i)
+    {
+        const float arcAngle = angle + (2.f * i / segments - 1.f) * wall.halfAngle;
+        const sf::Vector2f normal{std::cos(arcAngle), std::sin(arcAngle)};
+        strip[2 * i] = {origin + normal * (wall.radius - halfThickness), inside};
+        strip[2 * i + 1] = {origin + normal * (wall.radius + halfThickness), crest};
+    }
+    window.draw(strip);
+}
+
+void draw_earth_spike(sf::RenderTarget& window, const VisibleEarthSpike& spike)
+{
+    const bool warning = spike.impactIn > 0;
+    sf::CircleShape ring(spike.radius, 48);
+    ring.setOrigin({spike.radius, spike.radius});
+    ring.setPosition(spike.position);
+    ring.setOutlineThickness(-2.f);
+    ring.setOutlineColor(sf::Color(236, 189, 111, 215));
+    ring.setFillColor(warning ? sf::Color(154, 105, 63, 42) : sf::Color(189, 128, 68, 96));
+    window.draw(ring);
+
+    const auto center = spike.position;
+    const float radius = spike.radius;
+    const sf::Color dark(88, 63, 53);
+    const sf::Color light(241, 185, 107);
+    if (warning)
+    {
+        const std::array<sf::Vertex, 7> crack{
+            sf::Vertex{center + sf::Vector2f{-0.71f, -0.28f} * radius, dark},
+            sf::Vertex{center + sf::Vector2f{-0.29f, -0.16f} * radius, light},
+            sf::Vertex{center + sf::Vector2f{-0.20f, 0.09f} * radius, dark},
+            sf::Vertex{center + sf::Vector2f{0.03f, -0.08f} * radius, light},
+            sf::Vertex{center + sf::Vector2f{0.29f, 0.06f} * radius, dark},
+            sf::Vertex{center + sf::Vector2f{0.39f, -0.09f} * radius, light},
+            sf::Vertex{center + sf::Vector2f{0.70f, 0.16f} * radius, dark},
+        };
+        window.draw(crack.data(), crack.size(), sf::PrimitiveType::LineStrip);
+        return;
+    }
+
+    const std::array<sf::Vertex, 9> rocks{
+        sf::Vertex{center + sf::Vector2f{-0.58f, 0.30f} * radius, dark},
+        sf::Vertex{center + sf::Vector2f{-0.34f, -0.35f} * radius, light},
+        sf::Vertex{center + sf::Vector2f{-0.07f, 0.39f} * radius, dark},
+        sf::Vertex{center + sf::Vector2f{-0.37f, 0.29f} * radius, dark},
+        sf::Vertex{center + sf::Vector2f{-0.07f, -0.70f} * radius, light},
+        sf::Vertex{center + sf::Vector2f{0.33f, 0.42f} * radius, sf::Color(179, 119, 69)},
+        sf::Vertex{center + sf::Vector2f{0.07f, 0.35f} * radius, dark},
+        sf::Vertex{center + sf::Vector2f{0.40f, -0.32f} * radius, light},
+        sf::Vertex{center + sf::Vector2f{0.59f, 0.33f} * radius, dark},
+    };
+    window.draw(rocks.data(), rocks.size(), sf::PrimitiveType::Triangles);
+}
+
+void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
+               const sf::View& view, const std::optional<sf::Vector2f>& localAim, bool showHitboxes)
+{
+    window.setView(view);
 
     sf::RectangleShape floor(state.arenaSize);
-    floor.setFillColor(sf::Color(32, 44, 57));
+    floor.setFillColor(state.mudSlowTicks > 0 ? sf::Color(60, 46, 42) : sf::Color(32, 44, 57));
+    floor.setOutlineColor(sf::Color(114, 141, 166));
+    floor.setOutlineThickness(-2.f);
     window.draw(floor);
+
+    // World-space lines make camera movement visible even when the player stays centered.
+    constexpr float gridSpacing = 80.f;
+    const sf::Color gridColor(50, 65, 81);
+    for (float x = gridSpacing; x < state.arenaSize.x; x += gridSpacing)
+    {
+        const std::array<sf::Vertex, 2> line{
+            sf::Vertex{{x, 2.f}, gridColor},
+            sf::Vertex{{x, state.arenaSize.y - 2.f}, gridColor}
+        };
+        window.draw(line.data(), line.size(), sf::PrimitiveType::Lines);
+    }
+    for (float y = gridSpacing; y < state.arenaSize.y; y += gridSpacing)
+    {
+        const std::array<sf::Vertex, 2> line{
+            sf::Vertex{{2.f, y}, gridColor},
+            sf::Vertex{{state.arenaSize.x - 2.f, y}, gridColor}
+        };
+        window.draw(line.data(), line.size(), sf::PrimitiveType::Lines);
+    }
+
+    if (!state.earthSpikes.empty())
+    {
+        const auto topLeft = window.mapCoordsToPixel({0.f, 0.f}, view);
+        const auto bottomRight = window.mapCoordsToPixel(state.arenaSize, view);
+        const sf::IntRect arenaPixels{topLeft, bottomRight - topLeft};
+        if (const auto clip = arenaPixels.findIntersection(window.getViewport(view)))
+        {
+            const sf::Vector2f size{window.getSize()};
+            auto clippedView = view;
+            clippedView.setScissor({
+                sf::Vector2f{clip->position}.componentWiseDiv(size),
+                sf::Vector2f{clip->size}.componentWiseDiv(size),
+            });
+            window.setView(clippedView);
+            for (const auto& spike : state.earthSpikes)
+                draw_earth_spike(window, spike);
+            window.setView(view);
+        }
+    }
+
+    for (const auto& meteor : state.meteors)
+        draw_meteor(window, meteor);
+
+    for (const auto& wall : state.sandWalls)
+        draw_sand_wall(window, wall);
+
+    for (const auto& cloud : state.steamClouds)
+    {
+        sf::CircleShape vapor(cloud.radius, 64);
+        vapor.setOrigin({cloud.radius, cloud.radius});
+        vapor.setPosition(cloud.position);
+        vapor.setFillColor(sf::Color(173, 213, 218, 100));
+        vapor.setOutlineColor(sf::Color(200, 232, 231, 180));
+        vapor.setOutlineThickness(-2.f);
+        window.draw(vapor);
+    }
+
+    if (state.visionObscured)
+    {
+        sf::RectangleShape fog(view.getSize());
+        fog.setOrigin(view.getSize() / 2.f);
+        fog.setPosition(view.getCenter());
+        fog.setFillColor(sf::Color(123, 160, 171, 212));
+        window.draw(fog);
+    }
+
+    for (const auto& wave : state.fireWaves)
+        draw_fire_wave(window, wave);
 
     for (const auto& shot : state.projectiles)
     {
@@ -444,6 +823,12 @@ void draw_game(sf::RenderWindow& window, const ArenaState& state, int localId,
 
     for (const auto& [id, position] : state.positions)
     {
+        const auto aim = state.aims.find(id);
+        const auto direction = id == localId && localAim ? localAim
+            : (aim != state.aims.end() ? std::optional{aim->second} : std::nullopt);
+        if (direction && state.surfingPlayers.count(id) > 0)
+            draw_surf(window, position, *direction, state.playerRadius);
+
         sf::CircleShape player(state.playerRadius);
         player.setOrigin({state.playerRadius, state.playerRadius});
         player.setPosition(position);
@@ -469,14 +854,12 @@ void draw_game(sf::RenderWindow& window, const ArenaState& state, int localId,
         bar.setFillColor(sf::Color(109, 222, 157));
         window.draw(bar);
 
-        const auto aim = state.aims.find(id);
-        if (aim == state.aims.end())
+        if (!direction)
             continue;
 
-        const auto direction = id == localId && localAim ? *localAim : aim->second;
         const std::array<sf::Vertex, 2> line{
             sf::Vertex{position, sf::Color::White},
-            sf::Vertex{position + direction * 42.f, sf::Color::White}
+            sf::Vertex{position + *direction * 42.f, sf::Color::White}
         };
         window.draw(line.data(), line.size(), sf::PrimitiveType::Lines);
     }
@@ -569,7 +952,7 @@ void draw_selection(sf::RenderTarget& window, const sf::Font* font, const ArenaS
                enabled ? sf::Color(19, 26, 34) : muted);
 }
 
-void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaState& state)
+void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaState& state, int localId)
 {
     constexpr std::array<const char*, 3> keys{"Q", "E", "R"};
     constexpr float width = 210.f;
@@ -578,10 +961,24 @@ void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaS
     const float start = (viewport.x - (width * keys.size() + gap * (keys.size() - 1))) / 2.f;
     const float y = viewport.y - hudHeight + 7.f;
 
+    if (state.visionObscured)
+        draw_label(window, font, "Vision obscured by steam", 19u, {viewport.x / 2.f, 24.f},
+                   sf::Color(224, 248, 248));
+
+    if (state.mudSlowTicks > 0)
+    {
+        const auto tenths = (state.mudSlowTicks + 1) / 2;
+        const auto seconds = std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+        const float y = state.visionObscured ? 49.f : 24.f;
+        draw_label(window, font, "Slowed 50%  /  " + seconds + "s", 19u,
+                   {viewport.x / 2.f, y}, sf::Color(255, 206, 153));
+    }
+
     for (std::size_t slot = 0; slot < keys.size(); ++slot)
     {
         const float x = start + static_cast<float>(slot) * (width + gap);
         const float cooldown = state.skillCooldowns[slot];
+        const bool surfing = slot == 2 && state.surfingPlayers.count(localId) > 0;
         const bool ready = cooldown <= 0.f;
         const auto accent = element_color(state.skillElements[slot], sf::Color(193, 164, 255));
         sf::RectangleShape card({width, 60.f});
@@ -592,10 +989,13 @@ void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaS
         window.draw(card);
 
         draw_label(window, font, keys[slot], 23u, {x + 25.f, y + 29.f}, accent);
-        draw_label(window, font, state.skillElements[slot], 14u, {x + 120.f, y + 20.f}, sf::Color::White);
+        draw_label(window, font, skill_label(state, slot), 14u, {x + 120.f, y + 20.f}, sf::Color::White);
         const auto seconds = static_cast<int>(std::ceil(cooldown * 10.f));
-        const auto status = ready ? "READY"
-            : std::to_string(seconds / 10) + "." + std::to_string(seconds % 10) + "s";
+        auto status = std::to_string(seconds / 10) + "." + std::to_string(seconds % 10) + "s";
+        if (surfing)
+            status = "SURFING";
+        else if (ready)
+            status = "READY";
         draw_label(window, font, status, 13u, {x + 120.f, y + 41.f},
                    ready ? accent : sf::Color(179, 190, 207));
     }
@@ -655,6 +1055,10 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
         if (!receive_updates(serverFd, receiveBuffer, state, localId))
             return;
 
+        const auto localPlayer = state.positions.find(localId);
+        const auto view = localPlayer == state.positions.end()
+            ? std::nullopt : std::optional{player_view(localPlayer->second, window.getSize())};
+
         while (const auto event = window.pollEvent())
         {
             const auto* pressed = event->getIf<sf::Event::KeyPressed>();
@@ -681,15 +1085,19 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
                 if (state.phase == "PLAYING" && window.hasFocus()
                     && (pressed->code == Key::Q || pressed->code == Key::E || pressed->code == Key::R))
                 {
-                    const auto aim = mouse_aim(window, state, localId, sf::Mouse::getPosition(window));
+                    const auto pixel = sf::Mouse::getPosition(window);
+                    const auto aim = mouse_aim(window, view, pixel);
                     const auto previousAim = state.aims.find(localId);
                     if (aim || previousAim != state.aims.end())
                     {
                         const auto direction = aim ? *aim : previousAim->second;
-                        send_message(serverFd, "CAST_SKILL", {
-                            {"slot", pressed->code == Key::Q ? "Q" : (pressed->code == Key::E ? "E" : "R")},
+                        const std::size_t slot = pressed->code == Key::Q ? 0 : (pressed->code == Key::E ? 1 : 2);
+                        constexpr std::array<const char*, 3> slotNames{"Q", "E", "R"};
+                        Json payload{
+                            {"slot", slotNames[slot]},
                             {"aim", {{"x", direction.x}, {"y", direction.y}}},
-                        });
+                        };
+                        send_message(serverFd, "CAST_SKILL", payload);
                     }
                 }
             }
@@ -706,7 +1114,7 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
                 if (state.phase != "PLAYING")
                     continue;
 
-                const auto aim = mouse_aim(window, state, localId, click->position);
+                const auto aim = mouse_aim(window, view, click->position);
                 const auto previousAim = state.aims.find(localId);
                 if (aim || previousAim != state.aims.end())
                 {
@@ -724,7 +1132,7 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
         std::optional<sf::Vector2f> localAim;
         if (state.phase == "PLAYING")
         {
-            localAim = mouse_aim(window, state, localId, sf::Mouse::getPosition(window));
+            localAim = mouse_aim(window, view, sf::Mouse::getPosition(window));
             // Ignore changes smaller than about one degree of rotation.
             constexpr float minAimChange = 0.01745f;
             const bool aimChanged = localAim && (!lastAim ||
@@ -758,10 +1166,10 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
         else if (state.phase == "SELECTING")
             draw_selection(window, hasInterfaceFont ? &interfaceFont : nullptr, state, selectionLayout,
                            window.mapPixelToCoords(sf::Mouse::getPosition(window), window.getDefaultView()));
-        else if (state.phase == "PLAYING" || state.combatEnded)
-            draw_game(window, state, localId, localAim, showHitboxes);
+        else if (view && (state.phase == "PLAYING" || state.combatEnded))
+            draw_game(window, state, localId, *view, localAim, showHitboxes);
         if (hasInterfaceFont && state.phase == "PLAYING")
-            draw_skill_hud(window, interfaceFont, state);
+            draw_skill_hud(window, interfaceFont, state, localId);
         if (hasInterfaceFont && state.phase == "FINISHED")
             draw_result(window, interfaceFont, state, localId);
         window.display();

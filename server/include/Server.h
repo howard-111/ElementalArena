@@ -24,7 +24,7 @@ struct ClientSession {
     int moveY = 0;
     std::optional<Vec2> aim;
     std::optional<Vec2> pendingShot;
-    SkillDirections pendingCasts{};
+    SkillCasts pendingCasts{};
 };
 
 enum class HelloResult {

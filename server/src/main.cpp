@@ -107,6 +107,8 @@ void broadcast_room_state(const Room& room, Sessions& clients)
                 {"position", {{"x", player.position.x}, {"y", player.position.y}}},
                 {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
                 {"hp", player.hp}, {"max_hp", player.max_hp},
+                {"surfing", player.surfing},
+                {"mud_slow_ticks", player.mudSlowTicks},
                 {"first", element_name(player.first)}, {"second", element_name(player.second)},
                 {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}}
             });
@@ -586,7 +588,8 @@ void update_game(Room& room, Sessions& clients)
     std::array<Vec2, 2> directions{};
     std::array<std::optional<Vec2>, 2> aims{};
     std::array<std::optional<Vec2>, 2> shots{};
-    std::array<SkillDirections, 2> casts{};
+    std::array<SkillCasts, 2> casts{};
+    std::array<ClientSession*, 2> recipients{};
 
     for (std::size_t i = 0; i < game.players().size(); ++i)
     {
@@ -602,11 +605,13 @@ void update_game(Room& room, Sessions& clients)
         if (session == clients.end())
             return;
 
+        recipients[i] = &*session;
         directions[i] = {
             static_cast<float>(session->moveX),
             static_cast<float>(session->moveY),
         };
         aims[i] = session->aim;
+        session->aim.reset(); // Game keeps the accepted aim until another input changes it.
         shots[i] = session->pendingShot;
         session->pendingShot.reset();
         casts[i] = session->pendingCasts;
@@ -624,6 +629,8 @@ void update_game(Room& room, Sessions& clients)
             {"x", player.position.x},
             {"y", player.position.y},
             {"hp", player.hp},
+            {"surfing", player.surfing},
+            {"mud_slow_ticks", player.mudSlowTicks},
             {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}},
             {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
         });
@@ -652,18 +659,90 @@ void update_game(Room& room, Sessions& clients)
         projectiles.push_back(snapshotProjectile);
     }
 
-    const auto snapshot = make_message("GAME_SNAPSHOT", {
+    auto clouds = nlohmann::json::array();
+    for (const auto& cloud : game.steam_clouds())
+        clouds.push_back({{"x", cloud.position.x}, {"y", cloud.position.y}, {"radius", Game::steam_radius}});
+
+    auto waves = nlohmann::json::array();
+    for (const auto& wave : game.fire_waves())
+    {
+        waves.push_back({
+            {"x", wave.origin.x},
+            {"y", wave.origin.y},
+            {"aim", {{"x", wave.direction.x}, {"y", wave.direction.y}}},
+            {"radius", wave.radius},
+            {"half_angle", Game::fire_wave_half_angle},
+            {"thickness", Game::fire_wave_thickness},
+        });
+    }
+
+    auto meteors = nlohmann::json::array();
+    for (const auto& zone : game.meteor_zones())
+    {
+        const bool falling = game.tick() < zone.impactTick;
+        meteors.push_back({
+            {"x", zone.position.x},
+            {"y", zone.position.y},
+            {"radius", Game::meteor_radius()},
+            {"impact_in", falling ? zone.impactTick - game.tick() : 0},
+            {"burn_age", falling ? 0 : game.tick() - zone.impactTick},
+        });
+    }
+
+    auto sandWalls = nlohmann::json::array();
+    for (const auto& wall : game.sand_walls())
+    {
+        sandWalls.push_back({
+            {"x", wall.apex.x},
+            {"y", wall.apex.y},
+            {"normal", {{"x", wall.normal.x}, {"y", wall.normal.y}}},
+            {"width", Game::sand_wall_width()},
+            {"radius", Game::sand_wall_radius},
+            {"half_angle", Game::sand_wall_half_angle},
+            {"thickness", Game::sand_wall_thickness},
+        });
+    }
+
+    auto spikes = nlohmann::json::array();
+    for (const auto& spike : game.earth_spikes())
+    {
+        spikes.push_back({
+            {"x", spike.position.x},
+            {"y", spike.position.y},
+            {"radius", Game::earth_spike_radius},
+            {"impact_in", spike.impactTick > game.tick() ? spike.impactTick - game.tick() : 0},
+        });
+    }
+
+    const nlohmann::json payload{
         {"tick", game.tick()},
         {"players", players},
         {"projectiles", projectiles},
-    });
-    const auto frame = encode(snapshot.dump());
+        {"steam_clouds", clouds},
+        {"fire_waves", waves},
+        {"meteor_zones", meteors},
+        {"sand_walls", sandWalls},
+        {"earth_spikes", spikes},
+        {"vision_obscured", false},
+    };
+    const auto frame = encode(make_message("GAME_SNAPSHOT", payload).dump());
 
-    for (auto& client : clients)
+    for (std::size_t i = 0; i < recipients.size(); ++i)
     {
-        if (client.fd != -1 && client.player_id >= 0
-            && client.room_id == room.id && !client.dropPending)
-            queue_frame(client, frame);
+        if (game.vision_obscured(i))
+        {
+            auto obscured = payload;
+            obscured["players"] = nlohmann::json::array({players[i]});
+            obscured["projectiles"] = nlohmann::json::array();
+            obscured["fire_waves"] = nlohmann::json::array();
+            obscured["meteor_zones"] = nlohmann::json::array();
+            obscured["sand_walls"] = nlohmann::json::array();
+            obscured["earth_spikes"] = nlohmann::json::array();
+            obscured["vision_obscured"] = true;
+            queue_frame(*recipients[i], encode(make_message("GAME_SNAPSHOT", obscured).dump()));
+        }
+        else
+            queue_frame(*recipients[i], frame);
     }
 
     if (game.finished())

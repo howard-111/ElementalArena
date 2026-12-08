@@ -3,6 +3,8 @@
 #include "Framing.h"
 
 #include <array> // std::array
+#include <algorithm> // std::min_element
+#include <cmath> // std::abs, std::hypot
 #include <iostream>
 #include <stdexcept>
 
@@ -123,8 +125,8 @@ int main()
         require(combat.finished() && combat.winner() == 12, "lethal hit did not end the match");
         require(!combat.advance({}, {}, rightShot), "combat continued after match ended");
 
-        Game skills({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::EARTH}}});
-        std::array<SkillDirections, 2> casts{};
+        Game skills({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::FIRE}}});
+        std::array<SkillCasts, 2> casts{};
         casts[0][0] = Vec2{1.f, 0.f};
         require(skills.advance({}, {}, {}, casts), "Q did not create a projectile");
         require(skills.players()[0].cooldowns[0] == 2.f && skills.players()[0].cooldowns[1] == 0.f,
@@ -137,7 +139,7 @@ int main()
         const auto& spawned = skills.projectiles();
         require(spawned.size() == 4 && spawned[0].element == Element::WIND &&
                 spawned[1].element == Element::FIRE && spawned[2].element == Element::WATER &&
-                spawned[3].element == Element::EARTH,
+                spawned[3].element == Element::FIRE,
                 "cast did not use selected slot or cooldown rejected the wrong cast");
         skills.advance({}, {}, {}, casts);
         require(skills.projectiles().size() == 4, "cooldown allowed duplicate casts");
@@ -152,26 +154,400 @@ int main()
         require(skills.advance({}, {}, {}, casts) && skills.projectiles().size() == 4,
                 "skills could not be reused after cooldown");
 
-        Game combo({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::EARTH}}});
-        std::array<SkillDirections, 2> comboCasts{};
-        comboCasts[0][2] = Vec2{1.f, 0.f};
-        require(combo.advance({}, {}, {}, comboCasts), "R did not create a projectile");
-        const auto& combined = combo.projectiles().front();
-        require(combined.element == Element::WIND && combined.secondElement == Element::FIRE,
-                "R did not use both equipped elements");
-        require(combo.players()[0].cooldowns[0] == 0.f &&
-                combo.players()[0].cooldowns[1] == 0.f && combo.players()[0].cooldowns[2] == 2.f,
-                "R did not start its own cooldown");
-        comboCasts[0][0] = Vec2{0.f, -1.f};
-        comboCasts[0][1] = Vec2{0.f, -1.f};
-        combo.advance({}, {}, {}, comboCasts);
-        require(combo.projectiles().size() == 3 && combo.projectiles()[1].secondElement == Element::NONE &&
-                combo.projectiles()[2].secondElement == Element::NONE,
-                "R cooldown affected Q or E or allowed another R");
-        for (int tick = 0; tick < 39; ++tick)
-            combo.advance({}, {});
-        require(combo.players()[1].hp == 65 && combo.players()[0].cooldowns[2] == 0.f,
-                "combo did not hit once or its cooldown did not expire");
+        Game sand({{{12, Element::WIND, Element::EARTH}, {99, Element::WATER, Element::EARTH}}});
+        std::array<SkillCasts, 2> sandCasts{};
+        sandCasts[0][2] = Vec2{1.f, 0.f};
+        require(sand.advance({}, {}, {}, sandCasts) && sand.sand_walls().size() == 1 &&
+                sand.projectiles().empty(), "reverse sand combo did not create a wall");
+        const auto& wall = sand.sand_walls().front();
+        require(std::abs(wall.apex.x - 420.f) < 0.01f && wall.apex.y == 360.f &&
+                wall.normal.x == 1.f && wall.expireTick == sand.tick() + 60 &&
+                Game::sand_wall_width() > 300.f,
+                "sand wall placement, span or lifespan is wrong");
+
+        const std::array<std::optional<Vec2>, 2> opposedShots{{Vec2{1.f, 0.f}, Vec2{-1.f, 0.f}}};
+        sandCasts[0][0] = Vec2{1.f, 0.f};
+        sandCasts[0][1] = Vec2{1.f, 0.f};
+        sand.advance({}, {}, opposedShots, sandCasts);
+        for (int tick = 0; tick < 18; ++tick)
+            sand.advance({}, {});
+        require(sand.sand_walls().size() == 1 && sand.projectiles().empty() &&
+                sand.players()[0].hp == Game::initial_hp && sand.players()[1].hp == 45,
+                "sand wall did not let outgoing basic/Q/E through or did not stop the incoming shot");
+
+        const std::array<Vec2, 2> forward{{{1.f, 0.f}, {}}};
+        const std::array<Vec2, 2> backward{{{-1.f, 0.f}, {}}};
+        for (int tick = 0; tick < 13; ++tick)
+            sand.advance(forward, {});
+        const float insideWall = wall.apex.x - Game::sand_wall_thickness / 2.f - Game::player_radius;
+        const float outsideWall = wall.apex.x + Game::sand_wall_thickness / 2.f + Game::player_radius;
+        require(std::abs(sand.players()[0].position.x - insideWall) < 0.02f,
+                "wall caster crossed the inside face of the wall");
+        for (int tick = 0; tick < 13; ++tick)
+            sand.advance(backward, {});
+        std::array<SkillCasts, 2> wallOnly{};
+        wallOnly[0][2] = Vec2{1.f, 0.f};
+        while (sand.tick() < 60)
+            sand.advance({}, {}, {}, wallOnly);
+        require(sand.sand_walls().size() == 1, "sand wall expired early or could be recast");
+        const std::array<std::optional<Vec2>, 2> incoming{{std::nullopt, Vec2{-1.f, 0.f}}};
+        require(sand.advance({}, {}, incoming) && sand.sand_walls().empty(),
+                "sand wall did not vanish when its lifetime ended");
+        for (int tick = 0; tick < 12; ++tick)
+            sand.advance({}, {});
+        require(sand.players()[0].hp == 80, "expired sand wall still blocked incoming shots");
+
+        const std::array<Vec2, 2> opponentLeft{{{}, {-1.f, 0.f}}};
+        const std::array<Vec2, 2> down{{{0.f, 1.f}, {}}};
+        const std::array<Vec2, 2> up{{{0.f, -1.f}, {}}};
+        const auto goAroundSandWall = [&](Game& game) {
+            for (int tick = 0; tick < 2; ++tick)
+                game.advance(backward, {});
+            for (int tick = 0; tick < 18; ++tick)
+                game.advance(down, {});
+            for (int tick = 0; tick < 15; ++tick)
+                game.advance(forward, {});
+            for (int tick = 0; tick < 18; ++tick)
+                game.advance(up, {});
+            require(game.players()[0].position.x == 450.f && game.players()[0].position.y == 360.f,
+                    "the sand wall blocked movement past its end");
+        };
+
+        Game sandFront({{{12, Element::EARTH, Element::WIND}, {99, Element::FIRE, Element::WATER}}});
+        for (int tick = 0; tick < 42; ++tick)
+            sandFront.advance(opponentLeft, {});
+        sandFront.advance({}, {}, {}, wallOnly);
+        goAroundSandWall(sandFront);
+        sandFront.advance({}, {}, incoming);
+        sandFront.advance({}, {});
+        require(sandFront.players()[0].hp == 80 && sandFront.sand_walls().size() == 1,
+                "a target in front of the active wall could not be hit");
+
+        Game sandEdge({{{12, Element::EARTH, Element::WIND}, {99, Element::FIRE, Element::WATER}}});
+        sandEdge.advance({}, {}, {}, wallOnly);
+        for (int tick = 0; tick < 2; ++tick)
+            sandEdge.advance(backward, {});
+        const std::array<Vec2, 2> alongEdge{{{0.f, 1.f}, {0.f, 1.f}}};
+        for (int tick = 0; tick < 14; ++tick)
+            sandEdge.advance(alongEdge, {});
+        // y = 500 lies outside the old flat wall, but within the longer curve.
+        sandEdge.advance({}, {}, incoming);
+        for (int tick = 0; tick < 12; ++tick)
+            sandEdge.advance({}, {});
+        require(sandEdge.players()[0].hp == 100 && sandEdge.projectiles().empty(),
+                "the new curved edge did not stop an off-center shot");
+
+        Game sandCrossed({{{12, Element::EARTH, Element::WIND}, {99, Element::FIRE, Element::WATER}}});
+        for (int tick = 0; tick < 58; ++tick)
+            sandCrossed.advance(opponentLeft, {});
+        sandCrossed.advance({}, {}, {}, wallOnly);
+        goAroundSandWall(sandCrossed);
+        const std::array<std::optional<Vec2>, 2> opponentOutgoing{{std::nullopt, Vec2{1.f, 0.f}}};
+        sandCrossed.advance({}, {}, opponentOutgoing);
+        sandCrossed.advance({}, {});
+        require(sandCrossed.players()[0].hp == 80,
+                "one-way wall used ownership instead of shot direction");
+
+        Game sandSurf({{{12, Element::EARTH, Element::WIND}, {99, Element::WATER, Element::WIND}}});
+        for (int tick = 0; tick < 49; ++tick)
+            sandSurf.advance(opponentLeft, {});
+        sandSurf.advance({}, {}, {}, wallOnly);
+        for (int tick = 0; tick < 4; ++tick)
+            sandSurf.advance(opponentLeft, {});
+        require(std::abs(sandSurf.players()[1].position.x - outsideWall) < 0.02f,
+                "an opponent walked through the front of the wall");
+        const std::array<Vec2, 2> opponentRight{{{}, {1.f, 0.f}}};
+        for (int tick = 0; tick < 3; ++tick)
+            sandSurf.advance(opponentRight, {});
+        std::array<SkillCasts, 2> surfIntoWall{};
+        surfIntoWall[1][2] = Vec2{-1.f, 0.f};
+        sandSurf.advance({}, {}, {}, surfIntoWall);
+        for (int tick = 0; tick < 4; ++tick)
+            sandSurf.advance({}, {});
+        require(std::abs(sandSurf.players()[1].position.x - outsideWall) < 0.02f &&
+                sandSurf.players()[1].surfing && sandSurf.players()[0].hp == 100,
+                "the surf dash crossed the wall");
+
+        Game sandKnockback({{{12, Element::EARTH, Element::WIND}, {99, Element::FIRE, Element::WATER}}});
+        for (int tick = 0; tick < 58; ++tick)
+            sandKnockback.advance(opponentLeft, {});
+        sandKnockback.advance({}, {}, {}, wallOnly);
+        std::array<SkillCasts, 2> knockIntoWall{};
+        knockIntoWall[0][0] = Vec2{1.f, 0.f};
+        sandKnockback.advance({}, {}, {}, knockIntoWall);
+        for (int tick = 0; tick < 7; ++tick)
+            sandKnockback.advance({}, {});
+        require(sandKnockback.players()[1].hp == 75 &&
+                std::abs(sandKnockback.players()[1].position.x - insideWall) < 0.02f,
+                "earth spike knockback went through the wall");
+
+        Game sandOverlap({{{12, Element::EARTH, Element::WIND}, {99, Element::FIRE, Element::WATER}}});
+        for (int tick = 0; tick < 53; ++tick)
+            sandOverlap.advance(opponentLeft, {});
+        sandOverlap.advance({}, {}, {}, wallOnly);
+        sandOverlap.advance(opponentLeft, {});
+        require(sandOverlap.players()[1].position.x == 430.f,
+                "movement crossed deeper into a wall that spawned overlapping a player");
+        for (int tick = 0; tick < 3; ++tick)
+            sandOverlap.advance(opponentRight, {});
+        require(sandOverlap.players()[1].position.x == 460.f,
+                "a wall that spawned overlapping an opponent trapped them");
+
+        Game earth({{{12, Element::WATER, Element::EARTH}, {99, Element::FIRE, Element::WIND}}});
+        for (int tick = 0; tick < 49; ++tick)
+            earth.advance(opponentLeft, {});
+
+        std::array<SkillCasts, 2> spikeCast{};
+        spikeCast[0][1] = Vec2{1.f, 0.f};
+        require(earth.advance({}, {}, {}, spikeCast) && earth.projectiles().empty() &&
+                earth.earth_spikes().size() == 1 && earth.earth_spikes().front().position.x == 320.f &&
+                earth.earth_spikes().front().position.y == 360.f &&
+                earth.players()[0].cooldowns[0] == 0.f && earth.players()[0].cooldowns[1] == 2.f,
+                "E did not start the earth spikes at the caster with its own cooldown");
+        const auto castTick = earth.tick();
+        const auto firstImpact = earth.earth_spikes().front().impactTick;
+        earth.advance({}, {});
+        earth.advance({}, {});
+        const auto earlySpikes = earth.earth_spikes();
+        require(earlySpikes.size() == 2 && earlySpikes[1].position.x == 364.f &&
+                firstImpact == castTick + 4 && earlySpikes[1].impactTick == firstImpact + 2,
+                "earth spike previews did not advance outwards before their scheduled impacts");
+        for (int tick = 0; tick < 7; ++tick)
+            earth.advance({}, {});
+        require(earth.players()[1].hp == 100,
+                "earth spikes damaged the opponent before reaching them");
+        earth.advance({}, {});
+        require(earth.players()[1].hp == 75 && earth.players()[1].position.x == 515.f &&
+                earth.players()[0].hp == Game::initial_hp,
+                "earth spikes did not push and damage only the opponent");
+        for (int tick = 0; tick < 4; ++tick)
+            earth.advance({}, {});
+        require(earth.earth_spikes().back().position.x == 540.f && earth.players()[1].hp == 75 &&
+                earth.players()[1].position.x == 515.f,
+                "earth spikes exceeded their range or hit the same opponent more than once");
+        for (int tick = 0; tick < 6; ++tick)
+            earth.advance({}, {});
+        require(earth.earth_spikes().empty(), "earth spikes remained after the last impact expired");
+
+        Game earthEdge({{{12, Element::EARTH, Element::FIRE}, {99, Element::WIND, Element::WATER}}});
+        for (int tick = 0; tick < 95; ++tick)
+            earthEdge.advance(forward, {});
+        spikeCast = {};
+        spikeCast[0][0] = Vec2{1.f, 0.f};
+        earthEdge.advance({}, {}, {}, spikeCast);
+        require(earthEdge.earth_spikes().size() == 1 &&
+                earthEdge.earth_spikes().front().position.x == Game::width - Game::player_radius,
+                "an outward cast at the edge failed to start at the caster");
+        for (int tick = 0; tick < 10; ++tick)
+        {
+            earthEdge.advance({}, {});
+            const auto spikes = earthEdge.earth_spikes();
+            require(spikes.empty() || (spikes.size() == 1 &&
+                    spikes.front().position.x == Game::width - Game::player_radius),
+                    "the earth spike chain extended past the arena boundary");
+        }
+
+        Game steamImpact({{{12, Element::FIRE, Element::WATER}, {99, Element::EARTH, Element::WIND}}});
+        const std::array<Vec2, 2> approach{{{}, {-1.f, 0.f}}};
+        for (int tick = 0; tick < 21; ++tick)
+            steamImpact.advance(approach, {});
+
+        std::array<SkillCasts, 2> forwardR{};
+        forwardR[0][2] = Vec2{1.f, 0.f};
+        steamImpact.advance({}, {}, {}, forwardR);
+        for (int tick = 0; tick < 10; ++tick)
+            steamImpact.advance({}, {});
+        require(steamImpact.projectiles().empty() && steamImpact.steam_clouds().size() == 1,
+                "steam impact did not make a cloud");
+        require(steamImpact.vision_obscured(1) && steamImpact.players()[1].hp == Game::initial_hp,
+                "steam impact failed to obscure without dealing damage");
+
+        Game steamRange({{{12, Element::WATER, Element::FIRE}, {99, Element::EARTH, Element::WIND}}});
+        const std::array<Vec2, 2> retreat{{{}, {1.f, 0.f}}};
+        for (int tick = 0; tick < 3; ++tick)
+            steamRange.advance(retreat, {});
+        steamRange.advance({}, {}, {}, forwardR);
+        for (int tick = 0; tick < 11; ++tick)
+            steamRange.advance({}, {});
+        require(steamRange.steam_clouds().size() == 1 &&
+                steamRange.steam_clouds().front().position.x == 800.f &&
+                !steamRange.vision_obscured(1), "range-end steam did not use the reversed element pair");
+        steamRange.advance(approach, {});
+        require(steamRange.vision_obscured(1), "entering cloud did not obscure opponent");
+        const std::array<Vec2, 2> leaveCloud{{{1.f, 0.f}, {1.f, 0.f}}};
+        for (int tick = 0; tick < 37; ++tick)
+            steamRange.advance(leaveCloud, {});
+        require(!steamRange.vision_obscured(1) && !steamRange.vision_obscured(0) &&
+                steamRange.players()[0].position.x == 690.f,
+                "leaving steam did not restore vision or the caster was obscured");
+        for (int tick = 0; tick < 41; ++tick)
+            steamRange.advance({}, {});
+        require(!steamRange.steam_clouds().empty(), "steam expired too early");
+        require(steamRange.advance({}, {}) && steamRange.steam_clouds().empty(),
+                "steam did not expire or stationary expiry did not produce a snapshot");
+
+        // At x=540, y=510 the opponent is far from the center line but inside the arc.
+        Game waveHit({{{12, Element::FIRE, Element::WIND}, {99, Element::EARTH, Element::WATER}}});
+        for (int tick = 0; tick < 42; ++tick)
+            waveHit.advance(approach, {});
+        const std::array<Vec2, 2> moveDown{{{}, {0.f, 1.f}}};
+        for (int tick = 0; tick < 15; ++tick)
+            waveHit.advance(moveDown, {});
+
+        require(waveHit.advance({}, {}, {}, forwardR) && waveHit.fire_waves().size() == 1 &&
+                waveHit.projectiles().empty() && waveHit.fire_waves().front().radius == 45.f,
+                "fire and wind did not launch a forward arc");
+        for (int tick = 0; tick < 7; ++tick)
+            waveHit.advance({}, {});
+        require(waveHit.players()[1].hp == 45 && waveHit.players()[0].hp == Game::initial_hp,
+                "fire wave did not hit the off-center opponent exactly once");
+        require(waveHit.fire_waves().front().radius == 360.f &&
+                waveHit.advance({}, {}) && waveHit.fire_waves().empty(),
+                "fire wave range or removal was not synchronized");
+
+        Game waveMiss({{{12, Element::WIND, Element::FIRE}, {99, Element::EARTH, Element::WATER}}});
+        for (int tick = 0; tick < 46; ++tick)
+            waveMiss.advance(approach, {});
+        for (int tick = 0; tick < 24; ++tick)
+            waveMiss.advance(moveDown, {});
+        require(waveMiss.advance({}, {}, {}, forwardR) && waveMiss.fire_waves().size() == 1,
+                "wind and fire did not launch the same arc");
+        for (int tick = 0; tick < 8; ++tick)
+            waveMiss.advance({}, {});
+        require(waveMiss.players()[1].hp == Game::initial_hp,
+                "fire wave hit a player beyond the side of the arc");
+
+        Game meteor({{{12, Element::EARTH, Element::FIRE}, {99, Element::WIND, Element::WATER}}});
+        require(meteor.advance({}, {}, {}, forwardR) && meteor.meteor_zones().size() == 5 &&
+                meteor.projectiles().empty(), "earth and fire did not create five meteor warnings");
+
+        const auto radius = Game::meteor_radius();
+        constexpr float pi = 3.141592654f;
+        const auto coverage = 5 * pi * radius * radius / (Game::width * Game::height);
+        require(std::abs(coverage - 0.25f) < 0.001f, "meteors did not cover one quarter of the arena");
+        const auto distance = [](Vec2 a, Vec2 b) {
+            return std::hypot(a.x - b.x, a.y - b.y);
+        };
+        const auto& zones = meteor.meteor_zones();
+        const auto impact = zones.front().impactTick;
+        const auto expiry = zones.front().expireTick;
+        require(impact - meteor.tick() == 20 && expiry - impact == 80,
+                "unexpected meteor warning or burning duration");
+
+        for (std::size_t i = 0; i < zones.size(); ++i)
+        {
+            const auto center = zones[i].position;
+            require(center.x >= radius && center.x <= Game::width - radius &&
+                    center.y >= radius && center.y <= Game::height - radius,
+                    "meteor zone crossed the arena boundary");
+            for (std::size_t j = 0; j < i; ++j)
+                require(distance(center, zones[j].position) >= 2 * radius, "meteor zones overlap");
+        }
+
+        std::array<Vec2, 2> destinations{};
+        for (std::size_t i = 0; i < destinations.size(); ++i)
+        {
+            const auto position = meteor.players()[i].position;
+            const auto nearest = std::min_element(zones.begin(), zones.end(),
+                [&](const auto& a, const auto& b) {
+                    return distance(a.position, position) < distance(b.position, position);
+                });
+            destinations[i] = nearest->position;
+        }
+
+        std::optional<std::uint64_t> firstBurnTick;
+        while (meteor.tick() + 1 < expiry)
+        {
+            std::array<Vec2, 2> move{};
+            for (std::size_t i = 0; i < move.size(); ++i)
+            {
+                const auto position = meteor.players()[i].position;
+                const auto center = destinations[i];
+                if (distance(center, position) > radius - 5.f)
+                    move[i] = {center.x - position.x, center.y - position.y};
+            }
+            meteor.advance(move, {});
+            if (!firstBurnTick && meteor.tick() >= impact &&
+                distance(destinations[1], meteor.players()[1].position) <= radius)
+                firstBurnTick = meteor.tick();
+
+            const auto intervals = firstBurnTick
+                ? (meteor.tick() - *firstBurnTick + (*firstBurnTick == impact ? 0 : 1)) / 20
+                    + (*firstBurnTick == impact ? 1 : 0)
+                : 0;
+            require(meteor.players()[1].hp == Game::initial_hp - static_cast<int>(intervals) * 5,
+                    "meteor damage did not tick once per second of exposure");
+            require(meteor.players()[0].hp == Game::initial_hp, "meteor damaged its caster");
+        }
+        require(firstBurnTick && meteor.players()[1].hp < Game::initial_hp &&
+                distance(destinations[0], meteor.players()[0].position) <= radius,
+                "players did not reach the zones");
+        require(meteor.advance({}, {}) && meteor.meteor_zones().empty(),
+                "burning zones did not disappear after their lifetime");
+
+        Game surf({{{12, Element::WIND, Element::WATER}, {99, Element::FIRE, Element::EARTH}}});
+        const std::array<Vec2, 2> steerLeft{{{-1.f, 0.f}, {}}};
+        require(surf.advance(steerLeft, {}, {}, forwardR) && surf.players()[0].surfing &&
+                surf.players()[0].position.x == 345.f,
+                "surf did not start toward the aim while ignoring WASD");
+        std::array<SkillCasts, 2> surfSkill{};
+        surfSkill[0][0] = Vec2{0.f, -1.f};
+        const std::array<std::optional<Vec2>, 2> shootUp{{Vec2{0.f, -1.f}, std::nullopt}};
+        surf.advance(steerLeft, shootUp, shootUp, surfSkill);
+        require(surf.players()[0].position.x == 345.f && surf.players()[0].position.y == 335.f &&
+                surf.projectiles().size() == 2,
+                "surf did not steer toward new aim or blocked a basic attack or skill");
+
+        const std::array<std::optional<Vec2>, 2> aimRight{{Vec2{1.f, 0.f}, std::nullopt}};
+        surf.advance(steerLeft, aimRight);
+        for (int tick = 0; tick < 27; ++tick)
+            surf.advance(steerLeft, {});
+        require(surf.players()[0].position.x > surf.players()[1].position.x &&
+                surf.players()[1].hp == 70, "surf did not register contact damage");
+
+        const std::array<std::optional<Vec2>, 2> aimLeft{{Vec2{-1.f, 0.f}, std::nullopt}};
+        surf.advance({}, aimLeft);
+        while (surf.tick() < 60)
+            surf.advance({}, {});
+        require(surf.players()[0].surfing && surf.players()[1].hp == 70,
+                "surf ended early or damaged the same opponent twice");
+        const auto endX = surf.players()[0].position.x;
+        surf.advance(steerLeft, {}, {}, forwardR);
+        require(!surf.players()[0].surfing && surf.players()[0].position.x == endX - 10.f &&
+                surf.players()[0].cooldowns[2] == 2.f,
+                "surf did not end, restore WASD, or start cooldown after 60 ticks");
+        while (surf.tick() < 100)
+            surf.advance({}, {});
+        surf.advance({}, {}, {}, forwardR);
+        require(surf.players()[0].surfing, "surf could not restart after cooldown");
+
+        Game mud({{{12, Element::WATER, Element::EARTH}, {99, Element::FIRE, Element::WIND}}});
+        const std::array<Vec2, 2> bothDown{{{0.f, 1.f}, {0.f, 1.f}}};
+        require(mud.advance(bothDown, {}, {}, forwardR) && mud.projectiles().empty() &&
+                mud.players()[0].mudSlowTicks == 0 && mud.players()[1].mudSlowTicks == 100 &&
+                mud.players()[0].position.y == 370.f && mud.players()[1].position.y == 365.f,
+                "mud was not global, did not start immediately, or affected its caster");
+        mud.advance({}, {}, {}, forwardR);
+        require(mud.players()[1].mudSlowTicks == 99, "mud could be refreshed during cooldown");
+        while (mud.tick() < 100)
+            mud.advance({}, {});
+        require(mud.players()[1].mudSlowTicks == 1 && mud.players()[1].hp == Game::initial_hp,
+                "mud did not last 100 ticks or dealt damage");
+        require(mud.advance(bothDown, {}) && mud.players()[1].mudSlowTicks == 0 &&
+                mud.players()[0].position.y == 380.f && mud.players()[1].position.y == 375.f,
+                "walking speed did not recover when mud expired");
+        while (mud.tick() < 140)
+            mud.advance({}, {});
+        require(mud.advance({}, {}, {}, forwardR) && mud.players()[1].mudSlowTicks == 100,
+                "mud could not be cast again after cooldown");
+
+        Game mudAndSurf({{{12, Element::EARTH, Element::WATER}, {99, Element::WIND, Element::WATER}}});
+        auto simultaneous = forwardR;
+        simultaneous[1][2] = Vec2{-1.f, 0.f};
+        mudAndSurf.advance({}, {}, {}, simultaneous);
+        require(mudAndSurf.players()[1].surfing && mudAndSurf.players()[1].position.x == 947.5f &&
+                mudAndSurf.players()[1].mudSlowTicks == 100 && mudAndSurf.players()[0].mudSlowTicks == 0,
+                "reversed mud pair did not affect surfing on the same tick");
 
         Room rematch{2};
         require(rematch.add_player(12) && rematch.add_player(99), "rematch room setup failed");
