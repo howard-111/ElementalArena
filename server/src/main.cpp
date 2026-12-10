@@ -213,6 +213,8 @@ void disconnect_client(Rooms& rooms, Sessions& clients, ClientSession& client)
         broadcast_room_state(room, clients);
 }
 
+constexpr int serverPort = 9000;
+
 int open_listener()
 {
     const int listenFd = socket(AF_INET, SOCK_STREAM, 0);
@@ -224,9 +226,8 @@ int open_listener()
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(9000);
-    // 目前先只接受本機端的連線 之後再改成 INADDR_ANY 使用對外的 IP address
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(serverPort);
+    address.sin_addr.s_addr = htonl(INADDR_ANY); // 監聽所有本機 IPv4 介面
 
     if (bind(listenFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == -1)
     {
@@ -765,7 +766,7 @@ int main()
     Sessions clients{};
     Rooms rooms = create_rooms();
     int nextPlayerId = 0;
-    std::cout << "Listening on 127.0.0.1:9000\n";
+    std::cout << "Listening on 0.0.0.0:" << serverPort << '\n';
 
     auto nextTick = Clock::now() + tickInterval;
     while (true)

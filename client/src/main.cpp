@@ -1,4 +1,4 @@
-#include <arpa/inet.h>
+#include <arpa/inet.h>  // htons(), inet_pton()
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -93,8 +93,24 @@ int receive_welcome(int fd, std::vector<unsigned char>& buffer, unsigned char (&
 
 namespace {
 
-int connect_to_server()
+constexpr int serverPort = 9000;
+
+int connect_to_server(const char* serverIp)
 {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(serverPort);
+    if (inet_pton(AF_INET, serverIp, &address.sin_addr) != 1)
+    {
+        std::cerr << "Invalid server IPv4 address: " << serverIp << '\n';
+        return -1;
+    }
+    if (address.sin_addr.s_addr == htonl(INADDR_ANY))
+    {
+        std::cerr << "Use the server machine's IPv4 address instead of 0.0.0.0\n";
+        return -1;
+    }
+
     const int serverFd = socket(AF_INET, SOCK_STREAM, 0);
     if (serverFd == -1)
     {
@@ -102,14 +118,11 @@ int connect_to_server()
         return -1;
     }
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(9000);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
+    const auto endpoint = std::string(serverIp) + ":" + std::to_string(serverPort);
+    const auto connectError = "connect to " + endpoint;
     if (connect(serverFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == -1)
     {
-        std::perror("connect");
+        std::perror(connectError.c_str());
         close(serverFd);
         return -1;
     }
@@ -121,7 +134,7 @@ int connect_to_server()
         return -1;
     }
 
-    std::cout << "Connected to 127.0.0.1::9000\n";
+    std::cout << "Connected to " << endpoint << '\n';
     return serverFd;
 }
 
@@ -241,13 +254,14 @@ void run_console(int serverFd, std::vector<unsigned char>& recv_buffer, unsigned
 
 int main(int argc, char* argv[])
 {
-    if (argc != 2)
+    if (argc < 2 || argc > 3)
     {
-        std::cerr << "Usage: " << argv[0] << " nickname\n";
+        std::cerr << "Usage: " << argv[0] << " nickname [server-ip]\n";
         return 1;
     }
 
-    const int serverFd = connect_to_server();
+    const char* serverIp = argc == 3 ? argv[2] : "127.0.0.1";
+    const int serverFd = connect_to_server(serverIp);
     if (serverFd == -1)
         return 1;
 

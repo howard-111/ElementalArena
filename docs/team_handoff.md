@@ -10,7 +10,7 @@
 
 ## 建置和操作
 
-專案使用 C++17、CMake、nlohmann/json 和 POSIX TCP。SFML 3 是視窗版的選用依賴。Server 監聽 `127.0.0.1:9000`，目前在同一台電腦驗收。若舊 Server 還開著，先在它的終端按 Ctrl+C，再啟動新版本。
+專案使用 C++17、CMake、nlohmann/json 和 POSIX TCP。SFML 3 是視窗版的選用依賴。Server 監聽所有 IPv4 介面的 TCP `9000`。同機連線只需填暱稱，同一區網的其他電腦在暱稱後加上 Server 的 IPv4。操作範例見 [README](../README.md)。若舊 Server 還開著，先在它的終端按 Ctrl+C，再啟動新版本。
 
 在專案根目錄執行：
 
