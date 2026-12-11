@@ -18,6 +18,11 @@ struct PlayerSetup {
     Element second = Element::NONE;
 };
 
+struct Flame {
+    Vec2 direction;
+    std::uint64_t startTick;
+};
+
 struct GamePlayer {
     int player_id = -1;
     Vec2 position;
@@ -26,6 +31,8 @@ struct GamePlayer {
     int max_hp = 0;
     bool surfing = false;
     unsigned mudSlowTicks = 0;
+    std::optional<Flame> flame;
+    unsigned healEffectTicks = 0;
     Element first = Element::NONE;
     Element second = Element::NONE;
     // Q、E、R 的剩餘冷卻秒數，0 表示就緒。
@@ -41,6 +48,11 @@ struct Projectile {
     Vec2 direction;
     Element secondElement = Element::NONE;
     float distanceTraveled = 0.f;
+
+    bool is_wind_blade() const
+    {
+        return element == Element::WIND && secondElement == Element::NONE;
+    }
 
     bool creates_steam() const
     {
@@ -90,6 +102,11 @@ public:
     static constexpr float player_radius = 15.0f;
     static constexpr float projectile_radius = 4.0f;
     static constexpr float fireball_radius = 8.0f;
+    static constexpr float wind_blade_radius = 15.f;
+    static constexpr float flame_range = 155.f;
+    static constexpr float flame_half_angle = 0.488692191f; // radians
+    static constexpr std::uint64_t flame_ticks = 24;
+    static constexpr unsigned heal_effect_ticks = 12;
     static constexpr float steam_radius = 180.f;
     static constexpr float fire_wave_half_angle = 0.785398163f; // radians
     static constexpr float fire_wave_thickness = 48.f;
@@ -127,6 +144,7 @@ private:
         bool hitOpponent = false;
     };
 
+    bool advance_flames();
     void advance_fire_waves();
     void summon_earth_spikes(std::size_t ownerIndex, Vec2 direction);
     void advance_earth_spikes();

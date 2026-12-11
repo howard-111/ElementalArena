@@ -625,7 +625,7 @@ void update_game(Room& room, Sessions& clients)
     auto players = nlohmann::json::array();
     for (const auto& player : game.players())
     {
-        players.push_back({
+        nlohmann::json snapshotPlayer{
             {"id", player.player_id},
             {"x", player.position.x},
             {"y", player.position.y},
@@ -634,20 +634,30 @@ void update_game(Room& room, Sessions& clients)
             {"mud_slow_ticks", player.mudSlowTicks},
             {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}},
             {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
-        });
+        };
+        if (player.flame)
+        {
+            const auto& flame = *player.flame;
+            snapshotPlayer["flame"] = {
+                {"aim", {{"x", flame.direction.x}, {"y", flame.direction.y}}},
+                {"range", Game::flame_range},
+                {"half_angle", Game::flame_half_angle},
+                {"age", game.tick() - flame.startTick},
+            };
+        }
+        if (player.healEffectTicks > 0)
+            snapshotPlayer["heal_effect"] = static_cast<float>(player.healEffectTicks) / Game::heal_effect_ticks;
+        players.push_back(snapshotPlayer);
     }
 
     auto projectiles = nlohmann::json::array();
     for (const auto& projectile : game.projectiles())
     {
         const auto element = projectile.element;
-        const char* kind = "ELEMENTAL";
-        if (projectile.secondElement != Element::NONE)
-            kind = "COMBO";
-        else if (element == Element::NONE)
-            kind = "BASIC";
-        else if (element == Element::FIRE)
-            kind = "FIREBALL";
+        const bool windBlade = projectile.is_wind_blade();
+        const char* kind = projectile.secondElement != Element::NONE ? "COMBO" : "BASIC";
+        if (windBlade)
+            kind = "WIND_BLADE";
 
         nlohmann::json snapshotProjectile{
             {"x", projectile.position.x},
@@ -657,6 +667,11 @@ void update_game(Room& room, Sessions& clients)
         };
         if (projectile.secondElement != Element::NONE)
             snapshotProjectile["second_element"] = element_name(projectile.secondElement);
+        if (windBlade)
+        {
+            snapshotProjectile["aim"] = {{"x", projectile.direction.x}, {"y", projectile.direction.y}};
+            snapshotProjectile["radius"] = Game::wind_blade_radius;
+        }
         projectiles.push_back(snapshotProjectile);
     }
 

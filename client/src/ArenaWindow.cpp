@@ -4,6 +4,7 @@
 #include "Protocol.h" // make_message, parse_message
 
 #include <SFML/Graphics.hpp> // RenderWindow, shapes, view, events, mouse
+#include <cstdint> // std::uint8_t
 #include <algorithm> // std::clamp, std::find, std::max, std::min
 #include <vector> // std::vector
 #include <array> // std::array
@@ -56,11 +57,17 @@ bool load_interface_font(sf::Font& font)
     return false;
 }
 
+struct VisibleWindBlade {
+    sf::Vector2f direction;
+    float radius;
+};
+
 struct RenderedProjectile {
     sf::Vector2f position;
     bool skill;
     sf::Color color;
     std::optional<sf::Color> outline;
+    std::optional<VisibleWindBlade> blade;
 };
 
 struct VisibleSteam {
@@ -74,6 +81,13 @@ struct VisibleFireWave {
     float radius;
     float halfAngle;
     float thickness;
+};
+
+struct VisibleFlame {
+    sf::Vector2f direction;
+    float range;
+    float halfAngle;
+    unsigned age;
 };
 
 struct VisibleMeteor {
@@ -123,6 +137,8 @@ struct ArenaState {
     std::vector<RenderedProjectile> projectiles;
     std::vector<VisibleSteam> steamClouds;
     std::vector<VisibleFireWave> fireWaves;
+    std::map<int, VisibleFlame> flames;
+    std::map<int, float> healingEffects;
     std::vector<VisibleMeteor> meteors;
     std::vector<VisibleSandWall> sandWalls;
     std::vector<VisibleEarthSpike> earthSpikes;
@@ -205,6 +221,8 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
     state.projectiles.clear();
     state.steamClouds.clear();
     state.fireWaves.clear();
+    state.flames.clear();
+    state.healingEffects.clear();
     state.meteors.clear();
     state.sandWalls.clear();
     state.earthSpikes.clear();
@@ -340,6 +358,8 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                 }
             }
             state.positions.clear();
+            state.flames.clear();
+            state.healingEffects.clear();
             state.surfingPlayers.clear();
             state.mudSlowTicks = 0;
             state.meteors.clear();
@@ -378,6 +398,19 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                 }
                 if (player.value("surfing", false))
                     state.surfingPlayers.insert(id);
+                if (player.contains("flame"))
+                {
+                    const auto& flame = player.at("flame");
+                    const auto& aim = flame.at("aim");
+                    state.flames[id] = {
+                        {aim.at("x").get<float>(), aim.at("y").get<float>()},
+                        flame.at("range").get<float>(),
+                        flame.at("half_angle").get<float>(),
+                        flame.at("age").get<unsigned>(),
+                    };
+                }
+                if (player.contains("heal_effect"))
+                    state.healingEffects[id] = player.at("heal_effect").get<float>();
                 if (player.contains("hp"))
                     state.hp[id] = player.at("hp").get<int>();
                 if (player.contains("aim"))
@@ -402,11 +435,19 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                         if (secondMatch != elements.end())
                             outline = elementColors[secondMatch - elements.begin()];
                     }
+                    std::optional<VisibleWindBlade> blade;
+                    if (kind == "WIND_BLADE")
+                    {
+                        const auto& aim = projectile.at("aim");
+                        blade = VisibleWindBlade{{aim.at("x").get<float>(), aim.at("y").get<float>()},
+                                                 projectile.at("radius").get<float>()};
+                    }
                     state.projectiles.push_back({
                         {projectile.at("x").get<float>(), projectile.at("y").get<float>()},
-                        kind == "FIREBALL" || kind == "ELEMENTAL" || kind == "COMBO",
+                        kind != "BASIC",
                         color,
                         outline,
+                        blade,
                     });
                 }
             }
@@ -498,7 +539,17 @@ void handle_selection_click(int fd, ArenaState& state, const SelectionLayout& la
 std::string skill_label(const ArenaState& state, std::size_t slot)
 {
     const auto& element = state.skillElements[slot];
-    return slot < 2 && element == "EARTH" ? "EARTH SPIKE" : element;
+    if (slot == 2)
+        return element;
+    if (element == "FIRE")
+        return "FLAME JET";
+    if (element == "WATER")
+        return "HEAL";
+    if (element == "WIND")
+        return "WIND BLADE";
+    if (element == "EARTH")
+        return "EARTH SPIKE";
+    return element;
 }
 
 std::string window_title(const ArenaState& state, int localId)
@@ -515,7 +566,8 @@ std::string window_title(const ArenaState& state, int localId)
         {
             title += skillLabels[slot];
             title += skill_label(state, slot);
-            if (surfing && slot == 2)
+            if ((surfing && slot == 2)
+                || (slot < 2 && state.skillElements[slot] == "FIRE" && state.flames.count(localId) > 0))
                 title += " (active)";
             else if (state.skillCooldowns[slot] > 0.f)
                 title += " (" + std::to_string(static_cast<int>(std::ceil(state.skillCooldowns[slot]))) + "s)";
@@ -590,6 +642,63 @@ void draw_fire_wave(sf::RenderTarget& window, const VisibleFireWave& wave)
         strip[2 * i + 1] = {wave.origin + offset * wave.radius, sf::Color(255, 208, 116)};
     }
     window.draw(strip);
+}
+
+void draw_wind_blade(sf::RenderTarget& window, sf::Vector2f position, const VisibleWindBlade& blade)
+{
+    constexpr std::size_t segments = 16;
+    const sf::Vector2f side{-blade.direction.y, blade.direction.x};
+    sf::VertexArray strip(sf::PrimitiveType::TriangleStrip, 2 * (segments + 1));
+    for (std::size_t i = 0; i <= segments; ++i)
+    {
+        const float across = 2.f * i / segments - 1.f;
+        const float curve = 1.f - across * across;
+        const auto tip = position + side * (across * blade.radius)
+            + blade.direction * (blade.radius * (0.75f * curve - 0.45f));
+        strip[2 * i] = {tip, sf::Color(225, 255, 253)};
+        strip[2 * i + 1] = {tip - blade.direction * (blade.radius * 0.7f * curve),
+                            sf::Color(65, 200, 195, 170)};
+    }
+    window.draw(strip);
+}
+
+void draw_flame(sf::RenderTarget& window, sf::Vector2f position, const VisibleFlame& flame)
+{
+    constexpr std::size_t segments = 24;
+    const float angle = std::atan2(flame.direction.y, flame.direction.x);
+    const float phase = static_cast<float>(flame.age) * 0.85f;
+    sf::VertexArray cone(sf::PrimitiveType::TriangleFan, segments + 2);
+    sf::VertexArray core(sf::PrimitiveType::TriangleFan, segments + 2);
+    cone[0] = {position, sf::Color(255, 153, 66, 196)};
+    core[0] = {position, sf::Color(255, 244, 170, 250)};
+    for (std::size_t i = 0; i <= segments; ++i)
+    {
+        const float across = 2.f * i / segments - 1.f;
+        const float outerAngle = angle + across * flame.halfAngle;
+        const float coreAngle = angle + across * flame.halfAngle * 0.65f;
+        const sf::Vector2f outer{std::cos(outerAngle), std::sin(outerAngle)};
+        const sf::Vector2f inner{std::cos(coreAngle), std::sin(coreAngle)};
+        const float flicker = 0.5f + 0.5f * std::sin(phase + across * 22.f);
+        cone[i + 1] = {position + outer * flame.range,
+                       sf::Color(232, 64, 29, static_cast<std::uint8_t>(70.f + 60.f * flicker))};
+        core[i + 1] = {position + inner * (flame.range * (0.52f + 0.21f * flicker)),
+                       sf::Color(255, 155, 55, 115)};
+    }
+    window.draw(cone);
+    window.draw(core);
+}
+
+void draw_heal(sf::RenderTarget& window, sf::Vector2f position, float remaining, float playerRadius)
+{
+    remaining = std::clamp(remaining, 0.f, 1.f);
+    const float radius = playerRadius + 6.f + 25.f * (1.f - remaining);
+    sf::CircleShape ripple(radius, 40);
+    ripple.setOrigin({radius, radius});
+    ripple.setPosition(position);
+    ripple.setFillColor(sf::Color(88, 232, 192, static_cast<std::uint8_t>(72.f * remaining)));
+    ripple.setOutlineColor(sf::Color(139, 255, 221, static_cast<std::uint8_t>(230.f * remaining)));
+    ripple.setOutlineThickness(-3.f);
+    window.draw(ripple);
 }
 
 void draw_meteor(sf::RenderTarget& window, const VisibleMeteor& meteor)
@@ -808,6 +917,11 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
 
     for (const auto& shot : state.projectiles)
     {
+        if (shot.blade)
+        {
+            draw_wind_blade(window, shot.position, *shot.blade);
+            continue;
+        }
         const float radius = shot.skill ? state.fireballRadius : state.projectileRadius;
         sf::CircleShape projectile(radius);
         projectile.setOrigin({radius, radius});
@@ -820,6 +934,11 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
         }
         window.draw(projectile);
     }
+
+    for (const auto& [id, flame] : state.flames)
+        draw_flame(window, state.positions.at(id), flame);
+    for (const auto& [id, remaining] : state.healingEffects)
+        draw_heal(window, state.positions.at(id), remaining, state.playerRadius);
 
     for (const auto& [id, position] : state.positions)
     {
@@ -979,6 +1098,9 @@ void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaS
         const float x = start + static_cast<float>(slot) * (width + gap);
         const float cooldown = state.skillCooldowns[slot];
         const bool surfing = slot == 2 && state.surfingPlayers.count(localId) > 0;
+        const bool flaming = slot < 2 && state.skillElements[slot] == "FIRE" && state.flames.count(localId) > 0;
+        const bool fullHealth = slot < 2 && state.skillElements[slot] == "WATER"
+            && state.hp.count(localId) > 0 && state.hp.at(localId) == state.maxHp.at(localId);
         const bool ready = cooldown <= 0.f;
         const auto accent = element_color(state.skillElements[slot], sf::Color(193, 164, 255));
         sf::RectangleShape card({width, 60.f});
@@ -994,8 +1116,10 @@ void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaS
         auto status = std::to_string(seconds / 10) + "." + std::to_string(seconds % 10) + "s";
         if (surfing)
             status = "SURFING";
+        else if (flaming)
+            status = "ACTIVE";
         else if (ready)
-            status = "READY";
+            status = fullHealth ? "FULL HP" : "READY";
         draw_label(window, font, status, 13u, {x + 120.f, y + 41.f},
                    ready ? accent : sf::Color(179, 190, 207));
     }

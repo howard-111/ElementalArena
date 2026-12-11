@@ -134,14 +134,15 @@ bool players_crossed(const std::array<Vec2, 2>& previous, const std::array<GameP
     return x * x + y * y <= diameter * diameter;
 }
 
-bool intersects_fire_wave(const FireWave& wave, Vec2 target, float inner, float outer)
+bool intersects_sector(Vec2 origin, Vec2 direction, Vec2 target,
+                       float inner, float outer, float halfAngle)
 {
-    const Vec2 offset{target.x - wave.origin.x, target.y - wave.origin.y};
-    // Express the target in coordinates aligned with the wave. Only its nearest side matters.
-    const float forward = offset.x * wave.direction.x + offset.y * wave.direction.y;
-    const float lateral = std::abs(offset.y * wave.direction.x - offset.x * wave.direction.y);
-    static const float cosHalfAngle = std::cos(Game::fire_wave_half_angle);
-    static const float sinHalfAngle = std::sin(Game::fire_wave_half_angle);
+    const Vec2 offset{target.x - origin.x, target.y - origin.y};
+    // In coordinates aligned with the sector, only its nearest side matters.
+    const float forward = offset.x * direction.x + offset.y * direction.y;
+    const float lateral = std::abs(offset.y * direction.x - offset.x * direction.y);
+    const float cosHalfAngle = std::cos(halfAngle);
+    const float sinHalfAngle = std::sin(halfAngle);
     const float distance = std::hypot(forward, lateral);
     if (forward >= distance * cosHalfAngle)
         return std::abs(distance - std::clamp(distance, inner, outer)) <= Game::player_radius;
@@ -191,6 +192,9 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
     constexpr int surfDamage = 30;
     constexpr std::uint64_t cooldownTicks = 5;
     constexpr std::uint64_t skillCooldownTicks = 40;
+    constexpr std::uint64_t flameCooldownTicks = 60;
+    constexpr std::uint64_t healCooldownTicks = 160;
+    constexpr int healing = 25;
     constexpr std::uint64_t surfTicks = 60;
     constexpr unsigned mudTicks = 100;
     constexpr std::uint64_t sandWallTicks = 60;
@@ -211,6 +215,11 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
         if (player.mudSlowTicks > 0)
         {
             --player.mudSlowTicks;
+            changed = true;
+        }
+        if (player.healEffectTicks > 0)
+        {
+            --player.healEffectTicks;
             changed = true;
         }
     }
@@ -293,21 +302,50 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
         {
             auto& readyTick = nextSkillTick_[i][slot];
             const auto& cast = casts[i][slot];
+            const auto element = elements[slot];
             const bool surfCombo = slot == comboSlot && has_surf_combo(player);
             const bool mudCombo = slot == comboSlot && has_mud_combo(player);
             if (!surfCombo && !mudCombo && cast && tick_ >= readyTick)
             {
                 const auto direction = *cast;
                 const auto secondElement = slot == comboSlot ? player.second : Element::NONE;
-                const bool fireWind = (elements[slot] == Element::FIRE && secondElement == Element::WIND)
-                    || (elements[slot] == Element::WIND && secondElement == Element::FIRE);
-                const bool fireEarth = (elements[slot] == Element::FIRE && secondElement == Element::EARTH)
-                    || (elements[slot] == Element::EARTH && secondElement == Element::FIRE);
-                const bool sandWall = (elements[slot] == Element::EARTH && secondElement == Element::WIND)
-                    || (elements[slot] == Element::WIND && secondElement == Element::EARTH);
+                const bool fireWind = (element == Element::FIRE && secondElement == Element::WIND)
+                    || (element == Element::WIND && secondElement == Element::FIRE);
+                const bool fireEarth = (element == Element::FIRE && secondElement == Element::EARTH)
+                    || (element == Element::EARTH && secondElement == Element::FIRE);
+                const bool sandWall = (element == Element::EARTH && secondElement == Element::WIND)
+                    || (element == Element::WIND && secondElement == Element::EARTH);
                 readyTick = tick_ + skillCooldownTicks;
-                if (slot != comboSlot && elements[slot] == Element::EARTH)
-                    summon_earth_spikes(i, direction);
+                if (slot != comboSlot)
+                {
+                    switch (element)
+                    {
+                    case Element::FIRE:
+                        player.flame = Flame{direction, tick_};
+                        if (!aims[i])
+                            player.aim = direction;
+                        readyTick = tick_ + flame_ticks + flameCooldownTicks;
+                        break;
+                    case Element::WATER:
+                        if (player.hp > 0 && player.hp < player.max_hp)
+                        {
+                            player.hp = std::min(player.hp + healing, player.max_hp);
+                            player.healEffectTicks = heal_effect_ticks;
+                            readyTick = tick_ + healCooldownTicks;
+                        }
+                        else
+                            readyTick = tick_;
+                        break;
+                    case Element::WIND:
+                        projectiles_.push_back({i, element, player.position, direction});
+                        break;
+                    case Element::EARTH:
+                        summon_earth_spikes(i, direction);
+                        break;
+                    case Element::NONE:
+                        break;
+                    }
+                }
                 else if (sandWall)
                 {
                     const auto expires = tick_ + sandWallTicks;
@@ -319,10 +357,12 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
                 else if (fireEarth)
                     summon_meteors(i);
                 else
-                    projectiles_.push_back({i, elements[slot], player.position, direction, secondElement});
+                    projectiles_.push_back({i, element, player.position, direction, secondElement});
             }
 
-            const auto cooldownTick = surfCombo ? std::max(tick_, surfUntilTick_[i]) : tick_;
+            auto cooldownTick = surfCombo ? std::max(tick_, surfUntilTick_[i]) : tick_;
+            if (slot != comboSlot && element == Element::FIRE && player.flame)
+                cooldownTick = std::max(cooldownTick, player.flame->startTick + flame_ticks);
             const auto remainingTicks = cooldownTick < readyTick ? readyTick - cooldownTick : 0;
             const float remaining = static_cast<float>(remainingTicks) / 20.0f;
             changed = changed || player.cooldowns[slot] != remaining;
@@ -339,11 +379,11 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
         auto& target = players_[1 - projectile->ownerIndex];
         const auto start = projectile->position;
         const auto direction = projectile->direction;
-        const bool skill = projectile->element != Element::NONE;
         const bool steam = projectile->creates_steam();
+        const bool windBlade = projectile->is_wind_blade();
         const float projectileStep = steam ? std::min(40.f, steamRange - projectile->distanceTraveled)
-                                           : (skill ? 40.f : 60.f);
-        const float radius = skill ? fireball_radius : projectile_radius;
+                                           : (windBlade ? 65.f : 60.f);
+        const float radius = steam ? fireball_radius : (windBlade ? wind_blade_radius : projectile_radius);
         const float hitRadius = player_radius + radius;
         float travel = projectileStep;
         bool blocked = false;
@@ -358,7 +398,7 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
                 }
             }
         }
-        const int damage = skill ? 35 : 20;
+        const int damage = windBlade ? 30 : 20;
         const float along = std::clamp(
             (target.position.x - start.x) * direction.x
             + (target.position.y - start.y) * direction.y, 0.f, travel);
@@ -404,6 +444,8 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
     advance_meteors();
     changed = changed || !earthSpikeLines_.empty();
     advance_earth_spikes();
+    if (advance_flames())
+        changed = true;
 
     if (finished())
     {
@@ -417,9 +459,42 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
         {
             player.surfing = false;
             player.mudSlowTicks = 0;
+            player.flame.reset();
+            player.healEffectTicks = 0;
         }
     }
 
+    return changed;
+}
+
+bool Game::advance_flames()
+{
+    constexpr std::uint64_t pulseTicks = 4;
+    constexpr int damage = 6;
+    bool changed = false;
+    for (std::size_t i = 0; i < players_.size(); ++i)
+    {
+        auto& caster = players_[i];
+        if (!caster.flame)
+            continue;
+
+        changed = true;
+        auto& flame = *caster.flame;
+        const auto age = tick_ - flame.startTick;
+        if (age >= flame_ticks)
+        {
+            caster.flame.reset();
+            continue;
+        }
+
+        // The cast supplies the first direction; later aim inputs steer the same flame.
+        if (age > 0)
+            flame.direction = caster.aim;
+        auto& target = players_[1 - i];
+        if (age % pulseTicks == 0 && intersects_sector(caster.position, flame.direction,
+                                                       target.position, 0.f, flame_range, flame_half_angle))
+            target.hp = std::max(0, target.hp - damage);
+    }
     return changed;
 }
 
@@ -439,7 +514,8 @@ void Game::advance_fire_waves()
         wave.radius = std::min(range, wave.radius + step);
 
         auto& target = players_[1 - wave.ownerIndex];
-        if (!wave.hitOpponent && intersects_fire_wave(wave, target.position, inner, wave.radius))
+        if (!wave.hitOpponent && intersects_sector(wave.origin, wave.direction, target.position,
+                                                 inner, wave.radius, fire_wave_half_angle))
         {
             target.hp = std::max(0, target.hp - damage);
             wave.hitOpponent = true;

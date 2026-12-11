@@ -125,36 +125,82 @@ int main()
         require(combat.finished() && combat.winner() == 12, "lethal hit did not end the match");
         require(!combat.advance({}, {}, rightShot), "combat continued after match ended");
 
-        Game skills({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::FIRE}}});
-        std::array<SkillCasts, 2> casts{};
-        casts[0][0] = Vec2{1.f, 0.f};
-        require(skills.advance({}, {}, {}, casts), "Q did not create a projectile");
-        require(skills.players()[0].cooldowns[0] == 2.f && skills.players()[0].cooldowns[1] == 0.f,
-                "Q also put E on cooldown");
+        const std::array<Vec2, 2> opponentLeft{{{}, {-1.f, 0.f}}};
+        const std::array<Vec2, 2> forward{{{1.f, 0.f}, {}}};
+        const std::array<std::optional<Vec2>, 2> incoming{{std::nullopt, Vec2{-1.f, 0.f}}};
+        std::array<SkillCasts, 2> firstSkill{};
+        firstSkill[0][0] = Vec2{1.f, 0.f};
+        std::array<SkillCasts, 2> secondSkill{};
+        secondSkill[0][1] = Vec2{1.f, 0.f};
 
-        casts[0][1] = Vec2{1.f, 0.f};
-        casts[1][0] = Vec2{0.f, -1.f};
-        casts[1][1] = Vec2{0.f, -1.f};
-        skills.advance({}, {}, {}, casts);
-        const auto& spawned = skills.projectiles();
-        require(spawned.size() == 4 && spawned[0].element == Element::WIND &&
-                spawned[1].element == Element::FIRE && spawned[2].element == Element::WATER &&
-                spawned[3].element == Element::FIRE,
-                "cast did not use selected slot or cooldown rejected the wrong cast");
-        skills.advance({}, {}, {}, casts);
-        require(skills.projectiles().size() == 4, "cooldown allowed duplicate casts");
-
+        Game wind({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::FIRE}}});
+        require(wind.advance({}, {}, {}, firstSkill) && wind.projectiles().size() == 1 &&
+                wind.projectiles().front().is_wind_blade() && wind.projectiles().front().position.x == 385.f &&
+                wind.players()[0].cooldowns[0] == 2.f && wind.players()[0].cooldowns[1] == 0.f,
+                "wind did not launch a fast blade on its own slot");
         for (int tick = 0; tick < 39; ++tick)
-            skills.advance({}, {});
-        require(skills.players()[1].hp == 30 && skills.projectiles().empty(),
-                "two skill hits did not inflict 35 HP each");
-        require(skills.players()[0].hp == 100, "skill misses caused damage");
-        require(skills.players()[0].cooldowns[0] == 0.f && skills.players()[0].cooldowns[1] == 0.f,
-                "skill cooldowns did not expire");
-        require(skills.advance({}, {}, {}, casts) && skills.projectiles().size() == 4,
-                "skills could not be reused after cooldown");
+            wind.advance({}, {}, {}, firstSkill);
+        require(wind.players()[1].hp == 70 && wind.projectiles().empty(),
+                "wind blade did not hit exactly once or an early recast bypassed cooldown");
+        require(wind.advance({}, {}, {}, firstSkill) && wind.projectiles().size() == 1,
+                "wind blade could not be recast when ready");
 
-        Game sand({{{12, Element::WIND, Element::EARTH}, {99, Element::WATER, Element::EARTH}}});
+        Game fire({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::EARTH}}});
+        for (int tick = 0; tick < 44; ++tick)
+            fire.advance(opponentLeft, {});
+        require(fire.advance({}, {}, {}, secondSkill) && fire.projectiles().empty() &&
+                fire.players()[0].flame && fire.players()[0].cooldowns[0] == 0.f &&
+                fire.players()[0].cooldowns[1] == 3.f && fire.players()[1].hp == 100,
+                "fire did not start on E or damaged an opponent too far away");
+        const auto fireStart = fire.tick();
+        for (int tick = 0; tick < 4; ++tick)
+            fire.advance(forward, {}, {}, secondSkill);
+        require(fire.players()[0].position.x == 360.f && fire.players()[1].hp == 94 &&
+                fire.players()[0].flame->startTick == fireStart,
+                "fire did not follow its moving caster or was restarted during its duration");
+        const std::array<std::optional<Vec2>, 2> lookUp{{Vec2{0.f, -1.f}, std::nullopt}};
+        fire.advance({}, lookUp);
+        while (fire.tick() < fireStart + 8)
+            fire.advance({}, {});
+        require(fire.players()[0].flame->direction.y == -1.f && fire.players()[1].hp == 94,
+                "fire continued to damage the old target after turning away");
+        const std::array<std::optional<Vec2>, 2> lookRight{{Vec2{1.f, 0.f}, std::nullopt}};
+        fire.advance({}, lookRight);
+        while (fire.tick() < fireStart + Game::flame_ticks - 1)
+            fire.advance({}, {});
+        require(fire.players()[1].hp == 76 && fire.players()[0].hp == 100 && fire.players()[0].flame,
+                "fire pulse interval or duration is wrong");
+        require(fire.advance({}, {}) && !fire.players()[0].flame &&
+                fire.players()[0].cooldowns[1] == 3.f && fire.players()[1].hp == 76,
+                "fire did not expire into its cooldown");
+
+        Game water({{{12, Element::WATER, Element::FIRE}, {99, Element::EARTH, Element::WIND}}});
+        require(!water.advance({}, {}, {}, firstSkill) && water.players()[0].cooldowns[0] == 0.f,
+                "healing at full HP used its cooldown");
+        const auto takeBasicHit = [&] {
+            water.advance({}, {}, incoming);
+            for (int tick = 0; tick < 11; ++tick)
+                water.advance({}, {});
+        };
+        takeBasicHit();
+        require(water.players()[0].hp == 80 && water.advance({}, {}, {}, firstSkill) &&
+                water.players()[0].hp == 100 && water.players()[1].hp == 100 &&
+                water.projectiles().empty() && water.players()[0].healEffectTicks == Game::heal_effect_ticks &&
+                water.players()[0].cooldowns[0] == 8.f,
+                "heal exceeded max HP, had no effect, or spawned a projectile");
+        const auto healTick = water.tick();
+        takeBasicHit();
+        water.advance({}, {}, {}, firstSkill);
+        require(water.players()[0].hp == 80 && water.players()[0].healEffectTicks == 0,
+                "healing was allowed during cooldown or its effect did not fade");
+        takeBasicHit();
+        while (water.tick() < healTick + 159)
+            water.advance({}, {});
+        water.advance({}, {}, {}, firstSkill);
+        require(water.players()[0].hp == 85 && water.players()[0].cooldowns[0] == 8.f,
+                "the second heal did not restore 25 HP when its cooldown expired");
+
+        Game sand({{{12, Element::WIND, Element::EARTH}, {99, Element::WIND, Element::EARTH}}});
         std::array<SkillCasts, 2> sandCasts{};
         sandCasts[0][2] = Vec2{1.f, 0.f};
         require(sand.advance({}, {}, {}, sandCasts) && sand.sand_walls().size() == 1 &&
@@ -167,15 +213,14 @@ int main()
 
         const std::array<std::optional<Vec2>, 2> opposedShots{{Vec2{1.f, 0.f}, Vec2{-1.f, 0.f}}};
         sandCasts[0][0] = Vec2{1.f, 0.f};
-        sandCasts[0][1] = Vec2{1.f, 0.f};
+        sandCasts[1][0] = Vec2{-1.f, 0.f};
         sand.advance({}, {}, opposedShots, sandCasts);
         for (int tick = 0; tick < 18; ++tick)
             sand.advance({}, {});
         require(sand.sand_walls().size() == 1 && sand.projectiles().empty() &&
-                sand.players()[0].hp == Game::initial_hp && sand.players()[1].hp == 45,
-                "sand wall did not let outgoing basic/Q/E through or did not stop the incoming shot");
+                sand.players()[0].hp == Game::initial_hp && sand.players()[1].hp == 50,
+                "sand wall did not block incoming basics and wind blades while letting outgoing shots pass");
 
-        const std::array<Vec2, 2> forward{{{1.f, 0.f}, {}}};
         const std::array<Vec2, 2> backward{{{-1.f, 0.f}, {}}};
         for (int tick = 0; tick < 13; ++tick)
             sand.advance(forward, {});
@@ -190,14 +235,12 @@ int main()
         while (sand.tick() < 60)
             sand.advance({}, {}, {}, wallOnly);
         require(sand.sand_walls().size() == 1, "sand wall expired early or could be recast");
-        const std::array<std::optional<Vec2>, 2> incoming{{std::nullopt, Vec2{-1.f, 0.f}}};
         require(sand.advance({}, {}, incoming) && sand.sand_walls().empty(),
                 "sand wall did not vanish when its lifetime ended");
         for (int tick = 0; tick < 12; ++tick)
             sand.advance({}, {});
         require(sand.players()[0].hp == 80, "expired sand wall still blocked incoming shots");
 
-        const std::array<Vec2, 2> opponentLeft{{{}, {-1.f, 0.f}}};
         const std::array<Vec2, 2> down{{{0.f, 1.f}, {}}};
         const std::array<Vec2, 2> up{{{0.f, -1.f}, {}}};
         const auto goAroundSandWall = [&](Game& game) {

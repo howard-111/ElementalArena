@@ -77,12 +77,14 @@ ROOM_STATE 增加 game 欄位。WAITING／SELECTING 時為 null，初始化後�
 - aim 是單位方向向量。HP、場地大小與出生點都是展示用暫定值。
 - first／second 保留選擇順序；冷卻秒數 Q/E/R 初始為 0，Q、E、R 各自更新。
 - 開局資料透過 ROOM_STATE 傳送。PLAYING 時，Server 每 50 ms 更新一次，座標、瞄準、投射物、蒸氣、火浪、隕石、飛砂牆、岩刺、HP 或技能冷卻變動時在該房廣播 GAME_SNAPSHOT。
-- GAME_SNAPSHOT 的 payload 含 tick 與 players；每位玩家含 id、座標 x、y、HP、單位瞄準向量 aim 和技能冷卻 cooldowns。projectiles 含各投射物的座標、kind 和 element。左鍵為 BASIC／NONE，火為 FIREBALL／FIRE，其他三種元素為 ELEMENTAL 並帶各自的元素名稱。R 的 kind 為 COMBO，element 和 second_element 對應已確認的兩格。
+- GAME_SNAPSHOT 的 payload 含 tick 與 players；每位玩家含 id、座標 x、y、HP、單位瞄準向量 aim 和技能冷卻 cooldowns。projectiles 含各投射物的座標、kind 和 element。左鍵投射物為 BASIC／NONE。風刃為 WIND_BLADE／WIND，附 `aim` 和 `radius`。蒸氣的投射物為 COMBO，`element` 和 `second_element` 對應已確認的兩格。
 - `INPUT` 保留整數方向 `dx`、`dy`，可附上 `"aim":{"x":0,"y":1}`。Server 將有限且非零的向量正規化，省略時保留原方向。
 - 左鍵送出一次 `FIRE`，payload 為 `{"aim":{"x":1,"y":0}}`。Server 以相同規則驗證方向，每位玩家每 tick 最多處理一次射擊，每 5 tick 可發射一次。冷卻中的請求直接捨棄。
 - 基礎投射物每 tick 前進 60 單位，命中扣 20 HP。投射物依飛行線段和玩家圓形碰撞箱判定，命中或越界後移除。
 - Q 使用第一個元素，E 使用第二個，R 使用兩種元素。Client 送 `CAST_SKILL`，例如 `{"slot":"Q","aim":{"x":1,"y":0}}`。Server 依已確認的順序決定元素，各格每 tick 最多接受一次請求，冷卻中會捨棄。
-- 火、水、風的單元素技能暫用相同投射物數值。半徑 8（開局沿用 `fireball_radius` 欄位），每 tick 前進 40 單位，命中扣 35 HP。Q、E、R 暫時採用相同數值並各有 40 tick（約 2 秒）冷卻，左鍵攻擊獨立計算。
+- 風的 Q 或 E 射出風刃，每 tick 前進 65 單位，碰撞半徑 15，命中扣 30 HP。風刃沿用投射物的飛行判定與沙牆的單向阻擋，冷卻 2 秒。
+- 火的 Q 或 E 從角色前方噴火 1.2 秒，範圍 155 單位、扇形角度 56°。火焰隨角色移動並跟著瞄準方向轉動，每 0.2 秒判定一次，每次命中扣 6 HP。噴火結束後冷卻 3 秒。快照中施放者的 `flame` 含方向 `aim`、距離 `range`、半角 `half_angle` 和施放後經過的 tick 數 `age`。
+- 水的 Q 或 E 立即替自己回復最多 25 HP，冷卻 8 秒。滿血時保留技能。治癒時快照在施放者資料附 `heal_effect`，數值由 1 逐步降至 0，供 Client 繪製水波。
 - 火＋水或水＋火的 R 是蒸氣。投射物命中、碰到場地邊界或飛行 480 單位後生成蒸氣，半徑 180、持續 80 tick（約 4 秒）。蒸氣不扣血，只有進入範圍的對手會被遮蔽視野。
 - 快照的 `steam_clouds` 提供每朵蒸氣的 `x`、`y`、`radius`；`vision_obscured` 是該收件玩家的視野狀態。遮蔽時快照只提供自己的角色資料，暫停提供投射物、火浪、隕石區域、飛砂牆及岩刺。離開範圍或蒸氣消散後恢復。
 - 火＋風或風＋火的 R 朝瞄準方向推出 90° 弧形火浪，從施放位置每 tick 向外推進 45 單位，最遠 360。火浪寬 48 單位，每道命中同一位對手最多一次，造成 55 HP 傷害，冷卻沿用 R 的 40 tick。
