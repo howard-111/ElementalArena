@@ -8,6 +8,11 @@
 
 # CMake build output
 /build/
+/build-load/
+/load-results.csv
+/lan-load-results.csv
+/server-profile.csv
+/profile-summary.csv
 
 # macOS metadata
 .DS_Store

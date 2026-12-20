@@ -120,11 +120,11 @@ float limit_player_travel(const SandWall& wall, Vec2 start, Vec2 direction, floa
     return travel;
 }
 
-bool players_crossed(const std::array<Vec2, 2>& previous, const std::array<GamePlayer, 2>& players)
+bool players_crossed(Vec2 previousA, Vec2 previousB, Vec2 currentA, Vec2 currentB)
 {
-    const Vec2 start{previous[0].x - previous[1].x, previous[0].y - previous[1].y};
-    const Vec2 delta{players[0].position.x - players[1].position.x - start.x,
-                     players[0].position.y - players[1].position.y - start.y};
+    const Vec2 start{previousA.x - previousB.x, previousA.y - previousB.y};
+    const Vec2 delta{currentA.x - currentB.x - start.x,
+                     currentA.y - currentB.y - start.y};
     const float lengthSquared = delta.x * delta.x + delta.y * delta.y;
     const float t = lengthSquared > 0.f
         ? std::clamp(-(start.x * delta.x + start.y * delta.y) / lengthSquared, 0.f, 1.f) : 0.f;
@@ -154,35 +154,59 @@ bool intersects_sector(Vec2 origin, Vec2 direction, Vec2 target,
 }
 }
 
-Game::Game(const std::array<PlayerSetup, 2>& setup)
+Game::Game(const PlayerArray<PlayerSetup>& setup, std::size_t playerCount, GameMode mode)
+    : mode_(mode)
 {
-    if (setup[0].player_id == setup[1].player_id)
-        throw std::invalid_argument("Game requires two distinct player IDs");
+    if (playerCount < 2 || playerCount > maxRoomPlayers || (mode == GameMode::Team && playerCount != 4))
+        throw std::invalid_argument("Game requires 2 to 4 players");
+    players_.resize(playerCount);
 
-    for (std::size_t i = 0; i < setup.size(); ++i)
+    constexpr PlayerArray<Vec2> fourSpawns{{
+        {width * .25f, height * .25f}, {width * .75f, height * .25f},
+        {width * .25f, height * .75f}, {width * .75f, height * .75f}
+    }};
+    constexpr std::array<Vec2, 3> threeSpawns{{
+        {width * .5f, height * .2f}, {width * .25f, height * .75f},
+        {width * .75f, height * .75f}
+    }};
+
+    for (std::size_t i = 0; i < playerCount; ++i)
     {
         const auto& source = setup[i];
         if (source.player_id < 0 || !valid_element(source.first) ||
             !valid_element(source.second) || source.first == source.second)
             throw std::invalid_argument("Invalid player setup");
+        for (std::size_t j = 0; j < i; ++j)
+        {
+            if (setup[j].player_id == source.player_id)
+                throw std::invalid_argument("Game requires distinct player IDs");
+        }
 
         auto& player = players_[i];
         player.player_id = source.player_id;
-        // 出生位置依房間成員順序分配，不以全域 player_id 當陣列索引。
-        player.position = {i == 0 ? width * 0.25f : width * 0.75f, height * 0.5f};
-        player.aim = {i == 0 ? 1.0f : -1.0f, 0.0f};
+        player.team = team_for_slot(mode_, i);
+        if (playerCount == 2)
+            player.position = {i == 0 ? width * .25f : width * .75f, height * .5f};
+        else if (playerCount == 3)
+            player.position = threeSpawns[i];
+        else
+            player.position = fourSpawns[i];
+
+        const Vec2 towardCenter{width * .5f - player.position.x, height * .5f - player.position.y};
+        const float length = std::hypot(towardCenter.x, towardCenter.y);
+        player.aim = {towardCenter.x / length, towardCenter.y / length};
         player.hp = initial_hp;
         player.max_hp = initial_hp;
         player.first = source.first;
         player.second = source.second;
-        player.cooldowns.fill(0.0f);
     }
 }
 
-bool Game::advance(const std::array<Vec2, 2>& directions,
-                   const std::array<std::optional<Vec2>, 2>& aims,
-                   const std::array<std::optional<Vec2>, 2>& shots,
-                   const std::array<SkillCasts, 2>& casts)
+bool Game::advance(const PlayerArray<Vec2>& directions,
+                   const PlayerArray<std::optional<Vec2>>& aims,
+                   const PlayerArray<std::optional<Vec2>>& shots,
+                   const PlayerArray<SkillCasts>& casts,
+                   const PlayerArray<ShotReceipt>& receipts)
 {
     if (finished())
         return false;
@@ -224,22 +248,29 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
         }
     }
 
-    // Apply room-wide effects before moving either player so both see the same start tick.
+    // Apply room-wide effects before moving anyone so all players see the same start tick.
     for (std::size_t i = 0; i < players_.size(); ++i)
     {
         auto& readyTick = nextSkillTick_[i][comboSlot];
-        if (casts[i][comboSlot] && has_mud_combo(players_[i]) && tick_ >= readyTick)
+        if (players_[i].hp > 0 && casts[i][comboSlot] && has_mud_combo(players_[i]) && tick_ >= readyTick)
         {
-            players_[1 - i].mudSlowTicks = mudTicks;
+            for (std::size_t j = 0; j < players_.size(); ++j)
+            {
+                if (is_enemy(i, j) && players_[j].hp > 0)
+                    players_[j].mudSlowTicks = mudTicks;
+            }
             readyTick = tick_ + mudTicks + skillCooldownTicks;
             changed = true;
         }
     }
 
-    std::array<Vec2, 2> previousPositions{};
+    PlayerArray<Vec2> previousPositions{};
     for (std::size_t i = 0; i < players_.size(); ++i)
     {
         auto& player = players_[i];
+        previousPositions[i] = player.position;
+        if (player.hp <= 0)
+            continue;
         if (const auto& aim = aims[i]; aim && (aim->x != player.aim.x || aim->y != player.aim.y))
         {
             player.aim = *aim;
@@ -253,13 +284,12 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
             player.aim = *surfAim;
             surfUntilTick_[i] = tick_ + surfTicks;
             comboReadyTick = surfUntilTick_[i] + skillCooldownTicks;
-            surfHit_[i] = false;
+            surfHit_[i].fill(false);
         }
 
         const bool surfing = tick_ < surfUntilTick_[i];
         changed = changed || player.surfing != surfing;
         player.surfing = surfing;
-        previousPositions[i] = player.position;
 
         const auto& direction = surfing ? player.aim : directions[i];
         const float speed = surfing ? surfStep : step;
@@ -274,29 +304,45 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
         player.position = next;
     }
 
-    if ((players_[0].surfing || players_[1].surfing) && players_crossed(previousPositions, players_))
+    // Resolve all surf contacts from the same movement step before applying damage.
+    PlayerArray<int> surfDamageTaken{};
+    for (std::size_t i = 0; i < players_.size(); ++i)
     {
-        for (std::size_t i = 0; i < players_.size(); ++i)
+        if (players_[i].hp <= 0 || !players_[i].surfing)
+            continue;
+        for (std::size_t j = 0; j < players_.size(); ++j)
         {
-            if (players_[i].surfing && !surfHit_[i])
+            if (!is_enemy(i, j) || players_[j].hp <= 0 || surfHit_[i][j])
+                continue;
+            if (players_crossed(previousPositions[i], previousPositions[j],
+                                players_[i].position, players_[j].position))
             {
-                auto& opponent = players_[1 - i];
-                opponent.hp = std::max(0, opponent.hp - surfDamage);
-                surfHit_[i] = true;
+                surfDamageTaken[j] += surfDamage;
+                surfHit_[i][j] = true;
                 changed = true;
             }
         }
     }
+    for (std::size_t i = 0; i < players_.size(); ++i)
+        players_[i].hp = std::max(0, players_[i].hp - surfDamageTaken[i]);
 
     for (std::size_t i = 0; i < players_.size(); ++i)
     {
+        auto& player = players_[i];
+        if (receipts[i].receivedThrough > player.processedShotId)
+        {
+            player.processedShotId = receipts[i].receivedThrough;
+            changed = true;
+        }
+        if (player.hp <= 0)
+            continue;
         if (shots[i] && tick_ >= nextShotTick_[i])
         {
-            projectiles_.push_back({i, Element::NONE, players_[i].position, *shots[i]});
+            projectiles_.push_back({i, Element::NONE, players_[i].position, *shots[i],
+                                    Element::NONE, 0.f, nextProjectileId_++, receipts[i].requestId});
             nextShotTick_[i] = tick_ + cooldownTicks;
         }
 
-        auto& player = players_[i];
         const std::array<Element, 3> elements{player.first, player.second, player.first};
         for (std::size_t slot = 0; slot < elements.size(); ++slot)
         {
@@ -337,7 +383,8 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
                             readyTick = tick_;
                         break;
                     case Element::WIND:
-                        projectiles_.push_back({i, element, player.position, direction});
+                        projectiles_.push_back({i, element, player.position, direction,
+                                                Element::NONE, 0.f, nextProjectileId_++});
                         break;
                     case Element::EARTH:
                         summon_earth_spikes(i, direction);
@@ -357,7 +404,8 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
                 else if (fireEarth)
                     summon_meteors(i);
                 else
-                    projectiles_.push_back({i, element, player.position, direction, secondElement});
+                    projectiles_.push_back({i, element, player.position, direction,
+                                            secondElement, 0.f, nextProjectileId_++});
             }
 
             auto cooldownTick = surfCombo ? std::max(tick_, surfUntilTick_[i]) : tick_;
@@ -376,7 +424,6 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
     // Sweep the entire step so projectiles cannot skip a hitbox.
     for (auto projectile = projectiles_.begin(); projectile != projectiles_.end();)
     {
-        auto& target = players_[1 - projectile->ownerIndex];
         const auto start = projectile->position;
         const auto direction = projectile->direction;
         const bool steam = projectile->creates_steam();
@@ -399,18 +446,44 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
             }
         }
         const int damage = windBlade ? 30 : 20;
-        const float along = std::clamp(
-            (target.position.x - start.x) * direction.x
-            + (target.position.y - start.y) * direction.y, 0.f, travel);
-        const Vec2 closest{start.x + along * direction.x, start.y + along * direction.y};
-        const float dx = target.position.x - closest.x;
-        const float dy = target.position.y - closest.y;
-        if (dx * dx + dy * dy <= hitRadius * hitRadius && (!blocked || travel > 0.f))
+        std::optional<std::size_t> targetIndex;
+        float firstContact = travel;
+        Vec2 impact{};
+        for (std::size_t i = 0; i < players_.size(); ++i)
+        {
+            const auto& target = players_[i];
+            if (!is_enemy(projectile->ownerIndex, i) || target.hp <= 0 || (blocked && travel <= 0.f))
+                continue;
+
+            const Vec2 offset{target.position.x - start.x, target.position.y - start.y};
+            const float projection = offset.x * direction.x + offset.y * direction.y;
+            const float along = std::clamp(projection, 0.f, travel);
+            const Vec2 closest{start.x + along * direction.x, start.y + along * direction.y};
+            const float dx = target.position.x - closest.x;
+            const float dy = target.position.y - closest.y;
+            if (dx * dx + dy * dy > hitRadius * hitRadius)
+                continue;
+
+            const float perpendicularSquared = std::max(0.f,
+                offset.x * offset.x + offset.y * offset.y - projection * projection);
+            const float contact = std::max(0.f, projection -
+                std::sqrt(std::max(0.f, hitRadius * hitRadius - perpendicularSquared)));
+            if (!targetIndex || contact < firstContact)
+            {
+                targetIndex = i;
+                firstContact = contact;
+                impact = closest;
+            }
+        }
+        if (targetIndex)
         {
             if (steam)
-                steamClouds_.push_back({projectile->ownerIndex, closest, tick_ + steamLifetimeTicks});
+                steamClouds_.push_back({projectile->ownerIndex, impact, tick_ + steamLifetimeTicks});
             else
+            {
+                auto& target = players_[*targetIndex];
                 target.hp = std::max(0, target.hp - damage);
+            }
             projectile = projectiles_.erase(projectile);
             continue;
         }
@@ -447,22 +520,7 @@ bool Game::advance(const std::array<Vec2, 2>& directions,
     if (advance_flames())
         changed = true;
 
-    if (finished())
-    {
-        projectiles_.clear();
-        fireWaves_.clear();
-        steamClouds_.clear();
-        meteorZones_.clear();
-        sandWalls_.clear();
-        earthSpikeLines_.clear();
-        for (auto& player : players_)
-        {
-            player.surfing = false;
-            player.mudSlowTicks = 0;
-            player.flame.reset();
-            player.healEffectTicks = 0;
-        }
-    }
+    clear_inactive_effects();
 
     return changed;
 }
@@ -475,7 +533,7 @@ bool Game::advance_flames()
     for (std::size_t i = 0; i < players_.size(); ++i)
     {
         auto& caster = players_[i];
-        if (!caster.flame)
+        if (!caster.flame || caster.hp <= 0)
             continue;
 
         changed = true;
@@ -490,10 +548,15 @@ bool Game::advance_flames()
         // The cast supplies the first direction; later aim inputs steer the same flame.
         if (age > 0)
             flame.direction = caster.aim;
-        auto& target = players_[1 - i];
-        if (age % pulseTicks == 0 && intersects_sector(caster.position, flame.direction,
-                                                       target.position, 0.f, flame_range, flame_half_angle))
-            target.hp = std::max(0, target.hp - damage);
+        if (age % pulseTicks != 0)
+            continue;
+        for (std::size_t j = 0; j < players_.size(); ++j)
+        {
+            auto& target = players_[j];
+            if (is_enemy(i, j) && target.hp > 0 && intersects_sector(caster.position, flame.direction,
+                    target.position, 0.f, flame_range, flame_half_angle))
+                target.hp = std::max(0, target.hp - damage);
+        }
     }
     return changed;
 }
@@ -513,12 +576,16 @@ void Game::advance_fire_waves()
         const float inner = std::max(0.f, wave.radius - fire_wave_thickness);
         wave.radius = std::min(range, wave.radius + step);
 
-        auto& target = players_[1 - wave.ownerIndex];
-        if (!wave.hitOpponent && intersects_sector(wave.origin, wave.direction, target.position,
-                                                 inner, wave.radius, fire_wave_half_angle))
+        for (std::size_t i = 0; i < players_.size(); ++i)
         {
-            target.hp = std::max(0, target.hp - damage);
-            wave.hitOpponent = true;
+            auto& target = players_[i];
+            if (is_enemy(wave.ownerIndex, i) && target.hp > 0 && !wave.hitPlayers[i] &&
+                intersects_sector(wave.origin, wave.direction, target.position,
+                                  inner, wave.radius, fire_wave_half_angle))
+            {
+                target.hp = std::max(0, target.hp - damage);
+                wave.hitPlayers[i] = true;
+            }
         }
     }
 }
@@ -569,11 +636,13 @@ void Game::advance_meteors()
     for (std::size_t i = 0; i < players_.size(); ++i)
     {
         auto& player = players_[i];
+        if (player.hp <= 0)
+            continue;
         bool burning = false;
         bool impact = false;
         for (const auto& zone : meteorZones_)
         {
-            if (zone.ownerIndex == i || tick_ < zone.impactTick)
+            if (!is_enemy(zone.ownerIndex, i) || tick_ < zone.impactTick)
                 continue;
 
             const float dx = player.position.x - zone.position.x;
@@ -689,27 +758,30 @@ void Game::advance_earth_spikes()
     constexpr int damage = 25;
     for (auto& line : earthSpikeLines_)
     {
-        if (line.hitOpponent)
-            continue;
-
-        auto& opponent = players_[1 - line.ownerIndex];
-        for (const auto& spike : line.segments)
+        for (std::size_t i = 0; i < players_.size(); ++i)
         {
-            if (spike.impactTick != tick_)
+            auto& opponent = players_[i];
+            if (!is_enemy(line.ownerIndex, i) || opponent.hp <= 0 || line.hitPlayers[i])
                 continue;
 
-            const Vec2 away{opponent.position.x - spike.position.x, opponent.position.y - spike.position.y};
-            const float distance = std::hypot(away.x, away.y);
-            if (distance > hitRadius)
-                continue;
+            for (const auto& spike : line.segments)
+            {
+                if (spike.impactTick != tick_)
+                    continue;
 
-            const Vec2 direction = distance > 0.f
-                ? Vec2{away.x / distance, away.y / distance} : line.direction;
-            opponent.hp = std::max(0, opponent.hp - damage);
-            opponent.position = move_player(opponent.position, {direction.x * knockback,
-                                                                 direction.y * knockback});
-            line.hitOpponent = true;
-            break;
+                const Vec2 away{opponent.position.x - spike.position.x, opponent.position.y - spike.position.y};
+                const float distance = std::hypot(away.x, away.y);
+                if (distance > hitRadius)
+                    continue;
+
+                const Vec2 direction = distance > 0.f
+                    ? Vec2{away.x / distance, away.y / distance} : line.direction;
+                opponent.hp = std::max(0, opponent.hp - damage);
+                opponent.position = move_player(opponent.position, {direction.x * knockback,
+                                                                     direction.y * knockback});
+                line.hitPlayers[i] = true;
+                break;
+            }
         }
     }
 }
@@ -720,18 +792,84 @@ bool Game::vision_obscured(std::size_t playerIndex) const
     return std::any_of(steamClouds_.begin(), steamClouds_.end(), [&](const SteamCloud& cloud) {
         const float dx = position.x - cloud.position.x;
         const float dy = position.y - cloud.position.y;
-        return cloud.ownerIndex != playerIndex && dx * dx + dy * dy <= steam_radius * steam_radius;
+        return is_enemy(cloud.ownerIndex, playerIndex) && dx * dx + dy * dy <= steam_radius * steam_radius;
     });
+}
+
+void Game::clear_inactive_effects()
+{
+    const bool ended = finished();
+    if (ended)
+    {
+        projectiles_.clear();
+        fireWaves_.clear();
+        steamClouds_.clear();
+        meteorZones_.clear();
+        sandWalls_.clear();
+        earthSpikeLines_.clear();
+    }
+    for (auto& player : players_)
+    {
+        if (ended || player.hp <= 0)
+        {
+            player.surfing = false;
+            player.mudSlowTicks = 0;
+            player.flame.reset();
+            player.healEffectTicks = 0;
+        }
+    }
+}
+
+void Game::eliminate_player(int playerId)
+{
+    for (auto& player : players_)
+    {
+        if (player.player_id == playerId)
+        {
+            player.hp = 0;
+            break;
+        }
+    }
+    clear_inactive_effects();
+}
+
+bool Game::is_enemy(std::size_t owner, std::size_t target) const
+{
+    return owner != target &&
+           (mode_ == GameMode::FFA || players_[owner].team != players_[target].team);
 }
 
 bool Game::finished() const
 {
-    return players_[0].hp == 0 || players_[1].hp == 0;
+    if (mode_ == GameMode::FFA)
+    {
+        return std::count_if(players_.begin(), players_.end(),
+            [](const GamePlayer& player) { return player.hp > 0; }) <= 1;
+    }
+
+    bool teamAlive[2]{};
+    for (const auto& player : players_)
+    {
+        if (player.hp > 0)
+            teamAlive[player.team] = true;
+    }
+    return !teamAlive[0] || !teamAlive[1];
 }
 
 std::optional<int> Game::winner() const
 {
-    if (!finished() || (players_[0].hp == 0 && players_[1].hp == 0))
+    if (mode_ != GameMode::FFA || !finished())
         return std::nullopt;
-    return players_[players_[0].hp == 0 ? 1 : 0].player_id;
+    const auto survivor = std::find_if(players_.begin(), players_.end(),
+        [](const GamePlayer& player) { return player.hp > 0; });
+    return survivor == players_.end() ? std::nullopt : std::optional<int>{survivor->player_id};
+}
+
+std::optional<int> Game::winner_team() const
+{
+    if (mode_ != GameMode::Team || !finished())
+        return std::nullopt;
+    const auto survivor = std::find_if(players_.begin(), players_.end(),
+        [](const GamePlayer& player) { return player.hp > 0; });
+    return survivor == players_.end() ? std::nullopt : std::optional<int>{survivor->team};
 }

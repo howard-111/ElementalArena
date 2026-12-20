@@ -37,6 +37,8 @@ nlohmann::json parse_message(const std::string& text)
 
     if (type != "HELLO" && type != "WELCOME"
         && type != "ROOM_STATE" && type != "DEV_SIGNAL"
+        && type != "LOBBY_STATE" && type != "MATCHMAKE" && type != "CANCEL_MATCHMAKE"
+        && type != "RETURN_TO_LOBBY"
         && type != "PING" && type != "PONG"
         && type != "LEAVE" && type != "ERROR"
         && type != "INPUT" && type != "FIRE" && type != "CAST_SKILL" && type != "GAME_SNAPSHOT"

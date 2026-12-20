@@ -1,6 +1,9 @@
 #include "SelectionMessages.h"
 #include "Protocol.h"
 #include "Framing.h"
+#include "Server.h"
+#include "GameLoop.h" // TickScheduler
+#include "Lobby.h" // LobbyQueue
 
 #include <array> // std::array
 #include <algorithm> // std::min_element
@@ -27,6 +30,291 @@ int main()
 {
     try
     {
+        using namespace std::chrono_literals;
+        const TickScheduler::Clock::time_point start{};
+        TickScheduler scheduler(start);
+        require(scheduler.deadline() == start + 50ms && !scheduler.due(start + 49ms),
+                "initial tick deadline is incorrect");
+        require(scheduler.network_deadline(start + 10ms) == start + 50ms &&
+                scheduler.network_deadline(start + 49ms) == start + 69ms &&
+                scheduler.network_deadline(start + 50ms) == start + 70ms &&
+                scheduler.network_deadline(start + 70ms) == start + 110ms &&
+                scheduler.network_deadline(start + 150ms) == start + 225ms,
+                "network budget did not respect the deadline or overload bounds");
+        const auto late = start + 360ms;
+        std::size_t steps = 0;
+        while (scheduler.due(late) && steps < TickScheduler::maxCatchUpTicks)
+        {
+            scheduler.advance();
+            ++steps;
+        }
+        require(steps == 3 && scheduler.deadline() == start + 200ms &&
+                scheduler.skip_overdue(late) == 4 && scheduler.deadline() == start + 400ms,
+                "bounded catch-up did not preserve the fixed schedule");
+        require(scheduler.skip_overdue(late) == 0 && !scheduler.due(late),
+                "future deadlines were skipped");
+        scheduler.advance();
+        require(scheduler.deadline() == start + 450ms, "tick deadline drifted");
+
+        SessionManager<3> sessions;
+        require(sessions.size() == 3 && sessions.find_player(41, 8) == nullptr,
+                "empty session manager returned a player");
+        require(!sessions.register_player(0, 41, 8, "Alice"),
+                "a slot without a socket was registered");
+        sessions[1].fd = 20;
+        require(sessions.register_player(1, 41, 8, "Alice") &&
+                sessions.find_player(41, 8) == &sessions[1] &&
+                sessions[1].nickname == "Alice" &&
+                sessions.find_player(41, 9) == nullptr,
+                "registration or room-scoped lookup failed");
+        sessions[0].fd = 30;
+        require(!sessions.register_player(0, 41, 9, "Duplicate") &&
+                !sessions.register_player(1, 42, 8, "Occupied") &&
+                !sessions.register_player(3, 42, 8, "Invalid") &&
+                sessions.register_player(0, 42, 9, "Bob"),
+                "duplicate, occupied or invalid slot registration");
+        sessions[1].dropPending = true;
+        require(sessions.find_player(41, 8) == nullptr &&
+                sessions.find_player(42, 9) == &sessions[0],
+                "a pending disconnect was returned as a valid recipient");
+        sessions[1].dispatchPending = true;
+        sessions[1].moveX = 1;
+        sessions[1].pendingShot = Vec2{1.f, 0.f};
+        sessions.remove_player(1);
+        require(sessions[1].fd == -1 && sessions[1].player_id == -1 &&
+                sessions[1].room_id == 0 && !sessions[1].dropPending && !sessions[1].dispatchPending &&
+                sessions[1].moveX == 0 && !sessions[1].pendingShot &&
+                sessions.find_player(41, 8) == nullptr,
+                "disconnect did not clear index and all session state");
+
+        // The same fd and array slot may be reused, but the old player ID must be gone.
+        sessions[1].fd = 20;
+        require(sessions.register_player(1, 70, 8, "Carol") &&
+                sessions.find_player(70, 8) == &sessions[1] &&
+                sessions.find_player(41, 8) == nullptr &&
+                sessions.find_player(42, 9) == &sessions[0],
+                "recycled slot retained the previous player's index");
+        sessions[2].fd = 50; // connection refused before a HELLO was registered
+        sessions[2].closeAfterSend = true;
+        require(!sessions.register_player(2, 71, 9, "Rejected"),
+                "closing connection was registered");
+        sessions.remove_player(2);
+        require(sessions[2].fd == -1 && sessions.find_player(70, 8) == &sessions[1],
+                "rejected connection cleanup affected a live session");
+        sessions.remove_player(0);
+        sessions.remove_player(1);
+        require(!sessions.find_player(42, 9) && !sessions.find_player(70, 8),
+                "session index was not empty after disconnecting all players");
+
+        sessions[0].fd = 30;
+        require(sessions.register_player(0, 80, 0, "Lobby") &&
+                sessions.find_player(80) == &sessions[0] &&
+                sessions.find_player(80, 0) == nullptr &&
+                sessions[0].state == SessionState::Lobby && sessions.player_count() == 1,
+                "lobby session registration failed");
+        sessions[0].state = SessionState::Matchmaking;
+        sessions[0].enter_room(12);
+        sessions[0].moveX = 1;
+        sessions[0].pendingShot = Vec2{1.f, 0.f};
+        require(sessions.find_player(80, 12) == &sessions[0], "match did not attach to session");
+        sessions[0].enter_lobby();
+        require(sessions.find_player(80) == &sessions[0] && sessions.find_player(80, 12) == nullptr &&
+                sessions[0].state == SessionState::Lobby && sessions[0].moveX == 0 &&
+                !sessions[0].pendingShot && sessions.player_count() == 1,
+                "returning to lobby lost identity or retained game input");
+        sessions.remove_player(0);
+        require(sessions.player_count() == 0 && sessions.find_player(80) == nullptr,
+                "lobby disconnect retained the player");
+
+        // A detached connection keeps its identity, but never its old TCP buffers.
+        const SessionClock::time_point detachedAt{};
+        sessions[0].fd = 30;
+        require(sessions.register_player(0, 90, 7, "Reconnect"), "reconnect setup failed");
+        sessions[0].resumeToken = "test-token";
+        sessions[0].moveX = 1;
+        sessions[0].pendingShot = Vec2{1.f, 0.f};
+        sessions[0].outgoing = {42};
+        sessions[0].suspend(detachedAt);
+        require(sessions.player_count() == 1 && !sessions.find_player(90) &&
+                sessions.find_room_session(90, 7) == &sessions[0] &&
+                sessions[0].moveX == 0 && !sessions[0].pendingShot && sessions[0].outgoing.empty(),
+                "suspended player lost identity or retained old input");
+        sessions[1].fd = 31;
+        sessions[1].buffer = {1, 2, 3};
+        int previousFd = -1;
+        require(!sessions.resume_player(1, "wrong-token", detachedAt, previousFd) &&
+                !sessions.resume_player(1, "test-token", detachedAt + reconnectGrace, previousFd),
+                "wrong or expired resume token was accepted");
+        require(sessions.resume_player(1, "test-token", detachedAt + 1s, previousFd) &&
+                previousFd == -1 && sessions.find_player(90, 7) == &sessions[1] &&
+                sessions[1].buffer == std::vector<unsigned char>({1, 2, 3}) &&
+                sessions[1].needsSnapshot && sessions[0].player_id == -1 &&
+                !sessions[1].reconnectDeadline, "resume did not preserve identity and the new stream");
+        sessions[2].fd = 32;
+        require(sessions.resume_player(2, "test-token", detachedAt + 2s, previousFd) &&
+                previousFd == 31 && sessions.find_player(90, 7) == &sessions[2] &&
+                sessions[1].player_id == -1 && sessions.player_count() == 1,
+                "reconnection did not replace the old transport");
+        sessions.remove_player(2);
+
+        LobbyQueue lobby;
+        require(lobby.enqueue(80) && lobby.enqueue(81) && !lobby.enqueue(80) &&
+                !lobby.enqueue(-1) && lobby.for_size(2).size() == 2, "invalid queue admission");
+        lobby.remove(80);
+        require(lobby.enqueue(80) && lobby.for_size(2)[0] == 81 && lobby.for_size(2)[1] == 80,
+                "cancel and requeue did not preserve FIFO ordering");
+        lobby.for_size(2).pop_front();
+        lobby.remove(80);
+        require(lobby.for_size(2).empty(), "queue removal failed");
+
+        RoomManager matches{1};
+        require(!matches.create_match({80, 80}) && matches.size() == 0,
+                "invalid pair created a room");
+        auto* match = matches.create_match({80, 81});
+        require(match && match->state == RoomState::SELECTING &&
+                match->member[0] == 80 && match->member[1] == 81 &&
+                matches.size() == 1 && !matches.find_waiting_room() &&
+                !matches.create_match({82, 83}), "atomic pair admission or capacity failed");
+        require(matches.remove_player(match->id, 80) == match &&
+                matches.find_waiting_room() == match && !matches.create_match({81, 82}),
+                "waiting room was not available or duplicate player was admitted");
+
+        RoomManager roomManager{2};
+        require(roomManager.size() == 0 && roomManager.find_room(1) == nullptr,
+                "room manager should start empty");
+        require(roomManager.join_player(-1) == nullptr && roomManager.size() == 0,
+                "invalid player created a room");
+
+        auto* firstRoom = roomManager.join_player(10);
+        require(firstRoom && firstRoom->id == 1 && roomManager.size() == 1 &&
+                firstRoom->state == RoomState::WAITING, "first login did not create a room");
+        require(roomManager.join_player(10) == nullptr && roomManager.join_player(11) == firstRoom,
+                "duplicate or second login was assigned incorrectly");
+        auto* secondRoom = roomManager.join_player(12);
+        require(secondRoom && secondRoom->id == 2 && secondRoom != firstRoom &&
+                roomManager.join_player(13) == secondRoom && roomManager.size() == 2,
+                "full room did not cause dynamic room creation");
+        require(roomManager.join_player(14) == nullptr, "room limit was exceeded");
+
+        require(roomManager.remove_player(2, 13) == secondRoom &&
+                roomManager.remove_player(1, 11) == firstRoom &&
+                firstRoom->state == RoomState::WAITING && secondRoom->state == RoomState::WAITING,
+                "rooms did not return to waiting after a selection disconnect");
+        require(roomManager.join_player(12) == nullptr,
+                "player was admitted to another room with a lower ID");
+        require(roomManager.join_player(14) == firstRoom && roomManager.join_player(15) == secondRoom,
+                "automatic pairing did not use the lowest available room ID");
+        require(roomManager.remove_player(1, 15) == nullptr && roomManager.size() == 2,
+                "leaving an unrelated room corrupted the room manager");
+
+        require(secondRoom->select_elements(12, Element::FIRE, Element::WIND) &&
+                secondRoom->select_elements(15, Element::WATER, Element::EARTH) &&
+                secondRoom->confirm_selection(12) && secondRoom->confirm_selection(15),
+                "dynamic room could not start combat");
+        require(roomManager.remove_player(1, 10) == firstRoom &&
+                roomManager.remove_player(1, 14) == nullptr &&
+                roomManager.find_room(1) == nullptr && roomManager.size() == 1 &&
+                roomManager.find_room(2) == secondRoom && secondRoom->game.has_value(),
+                "erasing a room with a lower ID affected a playing room");
+
+        auto* thirdRoom = roomManager.join_player(16);
+        require(thirdRoom && thirdRoom->id == 3 && roomManager.join_player(17) == thirdRoom,
+                "released room capacity was not reusable with a new ID");
+        require(roomManager.remove_player(2, 12) == secondRoom &&
+                secondRoom->state == RoomState::FINISHED &&
+                roomManager.join_player(18) == nullptr,
+                "a finished room accepted a replacement player");
+        require(roomManager.remove_player(2, 15) == nullptr && roomManager.find_room(2) == nullptr,
+                "the last finished-room player did not release the room");
+        auto* fourthRoom = roomManager.join_player(18);
+        require(fourthRoom && fourthRoom->id == 4 && roomManager.find_room(3) == thirdRoom &&
+                roomManager.begin()->first == 3 && roomManager.size() == 2,
+                "room IDs were reused or ordered lookup was corrupted");
+        require(roomManager.remove_player(3, 16) == thirdRoom &&
+                roomManager.remove_player(3, 17) == nullptr &&
+                roomManager.remove_player(4, 18) == nullptr && roomManager.size() == 0,
+                "room manager did not reclaim all empty rooms");
+
+        RoomManager multiRooms{2};
+        auto* ffaRoom = multiRooms.create_match({101, 102, 103, 104});
+        require(ffaRoom && ffaRoom->member.size() == 4 &&
+                ffaRoom->state == RoomState::SELECTING, "four-player room was not created");
+        for (const int id : ffaRoom->member)
+        {
+            require(ffaRoom->select_elements(id, Element::WATER, Element::EARTH) &&
+                    ffaRoom->confirm_selection(id), "four-player selection failed");
+            if (id != 104)
+                require(ffaRoom->state == RoomState::SELECTING, "FFA started before everyone confirmed");
+        }
+        require(ffaRoom->state == RoomState::PLAYING && ffaRoom->game &&
+                ffaRoom->game->players().size() == 4, "four-player game failed to start");
+
+        auto& ffa = *ffaRoom->game;
+        PlayerArray<SkillCasts> ffaCasts{};
+        ffaCasts[0][2] = Vec2{1.f, 0.f};
+        ffa.advance({}, {}, {}, ffaCasts);
+        require(ffa.players()[0].mudSlowTicks == 0 &&
+                ffa.players()[1].mudSlowTicks == 100 &&
+                ffa.players()[2].mudSlowTicks == 100 &&
+                ffa.players()[3].mudSlowTicks == 100, "FFA area skill did not apply to every enemy");
+        PlayerArray<std::optional<Vec2>> ffaShots{};
+        ffaShots[0] = Vec2{0.f, 1.f};
+        for (int shot = 0; shot < 5; ++shot)
+        {
+            ffa.advance({}, {}, ffaShots);
+            for (int tick = 0; tick < 9; ++tick)
+                ffa.advance({}, {});
+        }
+        require(ffa.players()[2].hp == 0 && ffa.players()[1].hp == Game::initial_hp &&
+                ffa.players()[3].hp == Game::initial_hp && !ffa.finished(),
+                "FFA projectile hit the wrong player or first elimination ended the match");
+        const auto defeatedPosition = ffa.players()[2].position;
+        PlayerArray<Vec2> defeatedMove{};
+        defeatedMove[2] = {1.f, 0.f};
+        ffa.advance(defeatedMove, {});
+        require(ffa.players()[2].position.x == defeatedPosition.x &&
+                ffa.players()[2].position.y == defeatedPosition.y, "eliminated player moved");
+        ffa.eliminate_player(102);
+        require(!ffa.finished(), "FFA ended with two survivors");
+        ffa.eliminate_player(104);
+        require(ffa.finished() && ffa.winner() == 101, "FFA did not select last survivor");
+
+        RoomManager teamRooms{2};
+        auto* teamRoom = teamRooms.create_match({201, 202, 203, 204}, GameMode::Team);
+        require(teamRoom && teamRoom->mode == GameMode::Team &&
+                !teamRooms.create_match({205, 206}, GameMode::Team), "invalid team room admission");
+        for (const int id : teamRoom->member)
+        {
+            require(teamRoom->select_elements(id, Element::WATER, Element::EARTH) &&
+                    teamRoom->confirm_selection(id), "team selection failed");
+        }
+        auto& teamGame = *teamRoom->game;
+        require(teamGame.players()[0].team == 0 && teamGame.players()[2].team == 0 &&
+                teamGame.players()[1].team == 1 && teamGame.players()[3].team == 1,
+                "2v2 teams were not assigned correctly");
+        teamGame.advance({}, {}, {}, ffaCasts);
+        require(teamGame.players()[0].mudSlowTicks == 0 && teamGame.players()[2].mudSlowTicks == 0 &&
+                teamGame.players()[1].mudSlowTicks == 100 && teamGame.players()[3].mudSlowTicks == 100,
+                "team mud affected an ally or missed an enemy");
+        teamGame.advance({}, {}, ffaShots);
+        for (int tick = 0; tick < 15; ++tick)
+            teamGame.advance({}, {});
+        require(teamGame.players()[2].hp == 100, "team projectile damaged an ally");
+        PlayerArray<std::optional<Vec2>> enemyShots{};
+        enemyShots[0] = Vec2{1.f, 0.f};
+        for (int shot = 0; shot < 5; ++shot)
+        {
+            teamGame.advance({}, {}, enemyShots);
+            for (int tick = 0; tick < 12; ++tick)
+                teamGame.advance({}, {});
+        }
+        require(teamGame.players()[1].hp == 0 && !teamGame.finished(), "first enemy death ended 2v2");
+        teamGame.eliminate_player(203);
+        require(!teamGame.finished(), "team ended with one survivor on each side");
+        teamGame.eliminate_player(204);
+        require(teamGame.finished() && teamGame.winner_team() == 0 && !teamGame.winner(),
+                "team victory did not credit the surviving team");
+
         Room room{1};
         const auto choose = nlohmann::json{{"first", "FIRE"}, {"second", "WIND"}};
         const auto empty = nlohmann::json::object();
@@ -89,7 +377,7 @@ int main()
                 require(cooldown == 0, "initial cooldown not ready");
         }
         require(room.game->tick() == 0, "initial tick is not zero");
-        const std::array<Vec2, 2> towardCorners{{{-1.f, -1.f}, {1.f, 1.f}}};
+        const PlayerArray<Vec2> towardCorners{{{-1.f, -1.f}, {1.f, 1.f}}};
         for (int tick = 0; tick < 100; ++tick)
             room.game->advance(towardCorners, {});
         const auto& left = room.game->players()[0].position;
@@ -103,8 +391,8 @@ int main()
                 "pushing into both corners changed positions");
 
         Game combat({{{12, Element::FIRE, Element::WIND}, {99, Element::WATER, Element::EARTH}}});
-        const std::array<std::optional<Vec2>, 2> rightShot{{Vec2{1.f, 0.f}, std::nullopt}};
-        const std::array<std::optional<Vec2>, 2> miss{{Vec2{0.f, -1.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> rightShot{{Vec2{1.f, 0.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> miss{{Vec2{0.f, -1.f}, std::nullopt}};
         require(combat.advance({}, {}, miss), "firing did not change the snapshot");
         combat.advance({}, {}, rightShot);
         require(combat.projectiles().size() == 1, "cooldown allowed a second shot");
@@ -125,12 +413,12 @@ int main()
         require(combat.finished() && combat.winner() == 12, "lethal hit did not end the match");
         require(!combat.advance({}, {}, rightShot), "combat continued after match ended");
 
-        const std::array<Vec2, 2> opponentLeft{{{}, {-1.f, 0.f}}};
-        const std::array<Vec2, 2> forward{{{1.f, 0.f}, {}}};
-        const std::array<std::optional<Vec2>, 2> incoming{{std::nullopt, Vec2{-1.f, 0.f}}};
-        std::array<SkillCasts, 2> firstSkill{};
+        const PlayerArray<Vec2> opponentLeft{{{}, {-1.f, 0.f}}};
+        const PlayerArray<Vec2> forward{{{1.f, 0.f}, {}}};
+        const PlayerArray<std::optional<Vec2>> incoming{{std::nullopt, Vec2{-1.f, 0.f}}};
+        PlayerArray<SkillCasts> firstSkill{};
         firstSkill[0][0] = Vec2{1.f, 0.f};
-        std::array<SkillCasts, 2> secondSkill{};
+        PlayerArray<SkillCasts> secondSkill{};
         secondSkill[0][1] = Vec2{1.f, 0.f};
 
         Game wind({{{12, Element::WIND, Element::FIRE}, {99, Element::WATER, Element::FIRE}}});
@@ -158,13 +446,13 @@ int main()
         require(fire.players()[0].position.x == 360.f && fire.players()[1].hp == 94 &&
                 fire.players()[0].flame->startTick == fireStart,
                 "fire did not follow its moving caster or was restarted during its duration");
-        const std::array<std::optional<Vec2>, 2> lookUp{{Vec2{0.f, -1.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> lookUp{{Vec2{0.f, -1.f}, std::nullopt}};
         fire.advance({}, lookUp);
         while (fire.tick() < fireStart + 8)
             fire.advance({}, {});
         require(fire.players()[0].flame->direction.y == -1.f && fire.players()[1].hp == 94,
                 "fire continued to damage the old target after turning away");
-        const std::array<std::optional<Vec2>, 2> lookRight{{Vec2{1.f, 0.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> lookRight{{Vec2{1.f, 0.f}, std::nullopt}};
         fire.advance({}, lookRight);
         while (fire.tick() < fireStart + Game::flame_ticks - 1)
             fire.advance({}, {});
@@ -201,7 +489,7 @@ int main()
                 "the second heal did not restore 25 HP when its cooldown expired");
 
         Game sand({{{12, Element::WIND, Element::EARTH}, {99, Element::WIND, Element::EARTH}}});
-        std::array<SkillCasts, 2> sandCasts{};
+        PlayerArray<SkillCasts> sandCasts{};
         sandCasts[0][2] = Vec2{1.f, 0.f};
         require(sand.advance({}, {}, {}, sandCasts) && sand.sand_walls().size() == 1 &&
                 sand.projectiles().empty(), "reverse sand combo did not create a wall");
@@ -211,7 +499,7 @@ int main()
                 Game::sand_wall_width() > 300.f,
                 "sand wall placement, span or lifespan is wrong");
 
-        const std::array<std::optional<Vec2>, 2> opposedShots{{Vec2{1.f, 0.f}, Vec2{-1.f, 0.f}}};
+        const PlayerArray<std::optional<Vec2>> opposedShots{{Vec2{1.f, 0.f}, Vec2{-1.f, 0.f}}};
         sandCasts[0][0] = Vec2{1.f, 0.f};
         sandCasts[1][0] = Vec2{-1.f, 0.f};
         sand.advance({}, {}, opposedShots, sandCasts);
@@ -221,7 +509,7 @@ int main()
                 sand.players()[0].hp == Game::initial_hp && sand.players()[1].hp == 50,
                 "sand wall did not block incoming basics and wind blades while letting outgoing shots pass");
 
-        const std::array<Vec2, 2> backward{{{-1.f, 0.f}, {}}};
+        const PlayerArray<Vec2> backward{{{-1.f, 0.f}, {}}};
         for (int tick = 0; tick < 13; ++tick)
             sand.advance(forward, {});
         const float insideWall = wall.apex.x - Game::sand_wall_thickness / 2.f - Game::player_radius;
@@ -230,7 +518,7 @@ int main()
                 "wall caster crossed the inside face of the wall");
         for (int tick = 0; tick < 13; ++tick)
             sand.advance(backward, {});
-        std::array<SkillCasts, 2> wallOnly{};
+        PlayerArray<SkillCasts> wallOnly{};
         wallOnly[0][2] = Vec2{1.f, 0.f};
         while (sand.tick() < 60)
             sand.advance({}, {}, {}, wallOnly);
@@ -241,8 +529,8 @@ int main()
             sand.advance({}, {});
         require(sand.players()[0].hp == 80, "expired sand wall still blocked incoming shots");
 
-        const std::array<Vec2, 2> down{{{0.f, 1.f}, {}}};
-        const std::array<Vec2, 2> up{{{0.f, -1.f}, {}}};
+        const PlayerArray<Vec2> down{{{0.f, 1.f}, {}}};
+        const PlayerArray<Vec2> up{{{0.f, -1.f}, {}}};
         const auto goAroundSandWall = [&](Game& game) {
             for (int tick = 0; tick < 2; ++tick)
                 game.advance(backward, {});
@@ -270,7 +558,7 @@ int main()
         sandEdge.advance({}, {}, {}, wallOnly);
         for (int tick = 0; tick < 2; ++tick)
             sandEdge.advance(backward, {});
-        const std::array<Vec2, 2> alongEdge{{{0.f, 1.f}, {0.f, 1.f}}};
+        const PlayerArray<Vec2> alongEdge{{{0.f, 1.f}, {0.f, 1.f}}};
         for (int tick = 0; tick < 14; ++tick)
             sandEdge.advance(alongEdge, {});
         // y = 500 lies outside the old flat wall, but within the longer curve.
@@ -285,7 +573,7 @@ int main()
             sandCrossed.advance(opponentLeft, {});
         sandCrossed.advance({}, {}, {}, wallOnly);
         goAroundSandWall(sandCrossed);
-        const std::array<std::optional<Vec2>, 2> opponentOutgoing{{std::nullopt, Vec2{1.f, 0.f}}};
+        const PlayerArray<std::optional<Vec2>> opponentOutgoing{{std::nullopt, Vec2{1.f, 0.f}}};
         sandCrossed.advance({}, {}, opponentOutgoing);
         sandCrossed.advance({}, {});
         require(sandCrossed.players()[0].hp == 80,
@@ -299,10 +587,10 @@ int main()
             sandSurf.advance(opponentLeft, {});
         require(std::abs(sandSurf.players()[1].position.x - outsideWall) < 0.02f,
                 "an opponent walked through the front of the wall");
-        const std::array<Vec2, 2> opponentRight{{{}, {1.f, 0.f}}};
+        const PlayerArray<Vec2> opponentRight{{{}, {1.f, 0.f}}};
         for (int tick = 0; tick < 3; ++tick)
             sandSurf.advance(opponentRight, {});
-        std::array<SkillCasts, 2> surfIntoWall{};
+        PlayerArray<SkillCasts> surfIntoWall{};
         surfIntoWall[1][2] = Vec2{-1.f, 0.f};
         sandSurf.advance({}, {}, {}, surfIntoWall);
         for (int tick = 0; tick < 4; ++tick)
@@ -315,7 +603,7 @@ int main()
         for (int tick = 0; tick < 58; ++tick)
             sandKnockback.advance(opponentLeft, {});
         sandKnockback.advance({}, {}, {}, wallOnly);
-        std::array<SkillCasts, 2> knockIntoWall{};
+        PlayerArray<SkillCasts> knockIntoWall{};
         knockIntoWall[0][0] = Vec2{1.f, 0.f};
         sandKnockback.advance({}, {}, {}, knockIntoWall);
         for (int tick = 0; tick < 7; ++tick)
@@ -340,7 +628,7 @@ int main()
         for (int tick = 0; tick < 49; ++tick)
             earth.advance(opponentLeft, {});
 
-        std::array<SkillCasts, 2> spikeCast{};
+        PlayerArray<SkillCasts> spikeCast{};
         spikeCast[0][1] = Vec2{1.f, 0.f};
         require(earth.advance({}, {}, {}, spikeCast) && earth.projectiles().empty() &&
                 earth.earth_spikes().size() == 1 && earth.earth_spikes().front().position.x == 320.f &&
@@ -391,11 +679,11 @@ int main()
         }
 
         Game steamImpact({{{12, Element::FIRE, Element::WATER}, {99, Element::EARTH, Element::WIND}}});
-        const std::array<Vec2, 2> approach{{{}, {-1.f, 0.f}}};
+        const PlayerArray<Vec2> approach{{{}, {-1.f, 0.f}}};
         for (int tick = 0; tick < 21; ++tick)
             steamImpact.advance(approach, {});
 
-        std::array<SkillCasts, 2> forwardR{};
+        PlayerArray<SkillCasts> forwardR{};
         forwardR[0][2] = Vec2{1.f, 0.f};
         steamImpact.advance({}, {}, {}, forwardR);
         for (int tick = 0; tick < 10; ++tick)
@@ -406,7 +694,7 @@ int main()
                 "steam impact failed to obscure without dealing damage");
 
         Game steamRange({{{12, Element::WATER, Element::FIRE}, {99, Element::EARTH, Element::WIND}}});
-        const std::array<Vec2, 2> retreat{{{}, {1.f, 0.f}}};
+        const PlayerArray<Vec2> retreat{{{}, {1.f, 0.f}}};
         for (int tick = 0; tick < 3; ++tick)
             steamRange.advance(retreat, {});
         steamRange.advance({}, {}, {}, forwardR);
@@ -417,7 +705,7 @@ int main()
                 !steamRange.vision_obscured(1), "range-end steam did not use the reversed element pair");
         steamRange.advance(approach, {});
         require(steamRange.vision_obscured(1), "entering cloud did not obscure opponent");
-        const std::array<Vec2, 2> leaveCloud{{{1.f, 0.f}, {1.f, 0.f}}};
+        const PlayerArray<Vec2> leaveCloud{{{1.f, 0.f}, {1.f, 0.f}}};
         for (int tick = 0; tick < 37; ++tick)
             steamRange.advance(leaveCloud, {});
         require(!steamRange.vision_obscured(1) && !steamRange.vision_obscured(0) &&
@@ -433,7 +721,7 @@ int main()
         Game waveHit({{{12, Element::FIRE, Element::WIND}, {99, Element::EARTH, Element::WATER}}});
         for (int tick = 0; tick < 42; ++tick)
             waveHit.advance(approach, {});
-        const std::array<Vec2, 2> moveDown{{{}, {0.f, 1.f}}};
+        const PlayerArray<Vec2> moveDown{{{}, {0.f, 1.f}}};
         for (int tick = 0; tick < 15; ++tick)
             waveHit.advance(moveDown, {});
 
@@ -487,8 +775,8 @@ int main()
                 require(distance(center, zones[j].position) >= 2 * radius, "meteor zones overlap");
         }
 
-        std::array<Vec2, 2> destinations{};
-        for (std::size_t i = 0; i < destinations.size(); ++i)
+        PlayerArray<Vec2> destinations{};
+        for (std::size_t i = 0; i < meteor.players().size(); ++i)
         {
             const auto position = meteor.players()[i].position;
             const auto nearest = std::min_element(zones.begin(), zones.end(),
@@ -501,8 +789,8 @@ int main()
         std::optional<std::uint64_t> firstBurnTick;
         while (meteor.tick() + 1 < expiry)
         {
-            std::array<Vec2, 2> move{};
-            for (std::size_t i = 0; i < move.size(); ++i)
+            PlayerArray<Vec2> move{};
+            for (std::size_t i = 0; i < meteor.players().size(); ++i)
             {
                 const auto position = meteor.players()[i].position;
                 const auto center = destinations[i];
@@ -529,26 +817,26 @@ int main()
                 "burning zones did not disappear after their lifetime");
 
         Game surf({{{12, Element::WIND, Element::WATER}, {99, Element::FIRE, Element::EARTH}}});
-        const std::array<Vec2, 2> steerLeft{{{-1.f, 0.f}, {}}};
+        const PlayerArray<Vec2> steerLeft{{{-1.f, 0.f}, {}}};
         require(surf.advance(steerLeft, {}, {}, forwardR) && surf.players()[0].surfing &&
                 surf.players()[0].position.x == 345.f,
                 "surf did not start toward the aim while ignoring WASD");
-        std::array<SkillCasts, 2> surfSkill{};
+        PlayerArray<SkillCasts> surfSkill{};
         surfSkill[0][0] = Vec2{0.f, -1.f};
-        const std::array<std::optional<Vec2>, 2> shootUp{{Vec2{0.f, -1.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> shootUp{{Vec2{0.f, -1.f}, std::nullopt}};
         surf.advance(steerLeft, shootUp, shootUp, surfSkill);
         require(surf.players()[0].position.x == 345.f && surf.players()[0].position.y == 335.f &&
                 surf.projectiles().size() == 2,
                 "surf did not steer toward new aim or blocked a basic attack or skill");
 
-        const std::array<std::optional<Vec2>, 2> aimRight{{Vec2{1.f, 0.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> aimRight{{Vec2{1.f, 0.f}, std::nullopt}};
         surf.advance(steerLeft, aimRight);
         for (int tick = 0; tick < 27; ++tick)
             surf.advance(steerLeft, {});
         require(surf.players()[0].position.x > surf.players()[1].position.x &&
                 surf.players()[1].hp == 70, "surf did not register contact damage");
 
-        const std::array<std::optional<Vec2>, 2> aimLeft{{Vec2{-1.f, 0.f}, std::nullopt}};
+        const PlayerArray<std::optional<Vec2>> aimLeft{{Vec2{-1.f, 0.f}, std::nullopt}};
         surf.advance({}, aimLeft);
         while (surf.tick() < 60)
             surf.advance({}, {});
@@ -565,7 +853,7 @@ int main()
         require(surf.players()[0].surfing, "surf could not restart after cooldown");
 
         Game mud({{{12, Element::WATER, Element::EARTH}, {99, Element::FIRE, Element::WIND}}});
-        const std::array<Vec2, 2> bothDown{{{0.f, 1.f}, {0.f, 1.f}}};
+        const PlayerArray<Vec2> bothDown{{{0.f, 1.f}, {0.f, 1.f}}};
         require(mud.advance(bothDown, {}, {}, forwardR) && mud.projectiles().empty() &&
                 mud.players()[0].mudSlowTicks == 0 && mud.players()[1].mudSlowTicks == 100 &&
                 mud.players()[0].position.y == 370.f && mud.players()[1].position.y == 365.f,

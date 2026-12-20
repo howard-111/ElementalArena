@@ -1,4 +1,5 @@
 #include "ArenaWindow.h"
+#include "SnapshotInterpolator.h" // RenderPose, SnapshotInterpolator
 
 #include "Framing.h" // encode, try_extract
 #include "Protocol.h" // make_message, parse_message
@@ -18,6 +19,8 @@
 #include <stdexcept> // std::runtime_error
 #include <string> // std::string
 #include <sys/socket.h> // recv, MSG_DONTWAIT
+#include <unistd.h> // close
+#include <chrono> // steady_clock, seconds, milliseconds
 
 bool send_frame(int fd, const std::vector<unsigned char>& frame);
 
@@ -68,6 +71,19 @@ struct RenderedProjectile {
     sf::Color color;
     std::optional<sf::Color> outline;
     std::optional<VisibleWindBlade> blade;
+    std::optional<std::uint64_t> id;
+    int ownerId = -1;
+    std::uint64_t shotId = 0;
+    sf::Vector2f direction{};
+};
+
+struct LocalShotPrediction {
+    std::uint64_t shotId;
+    sf::Vector2f origin;
+    sf::Vector2f direction;
+    SnapshotInterpolator::Clock::time_point firedAt;
+    std::optional<SnapshotInterpolator::Clock::time_point> correctionAt;
+    sf::Vector2f correction{};
 };
 
 struct VisibleSteam {
@@ -113,12 +129,20 @@ struct VisibleEarthSpike {
 };
 
 struct ArenaState {
-    std::string phase = "WAITING";
+    std::string phase = "CONNECTING";
+    bool lobbyEnabled = false;
+    bool lobbyActionPending = false;
     std::string error;
     int roomId = 0;
     std::size_t roomPlayers = 0;
+    std::size_t offlinePlayers = 0;
+    int reconnectSeconds = 0;
+    std::size_t roomCapacity = 2;
+    int matchSize = 2;
+    bool teamMode = false;
+    int localTeam = -1;
     bool confirmed = false;
-    bool opponentConfirmed = false;
+    std::size_t confirmedPlayers = 0;
     bool confirmationPending = false;
     int first = -1;
     int second = -1;
@@ -132,9 +156,15 @@ struct ArenaState {
     bool rematchAvailable = false;
     bool rematchReady = false;
     std::optional<int> winner;
+    std::optional<int> winnerTeam;
+    std::map<int, int> teams;
     std::map<int, int> hp;
     std::map<int, int> maxHp;
     std::vector<RenderedProjectile> projectiles;
+    std::vector<LocalShotPrediction> localShots;
+    std::uint64_t processedShotId = 0;
+    SnapshotInterpolator::Clock::time_point nextPredictedFire{};
+    SnapshotInterpolator::Clock::time_point lastSnapshotReceived{};
     std::vector<VisibleSteam> steamClouds;
     std::vector<VisibleFireWave> fireWaves;
     std::map<int, VisibleFlame> flames;
@@ -148,6 +178,93 @@ struct ArenaState {
     std::map<int, sf::Vector2f> aims;
     std::set<int> surfingPlayers;
 };
+
+RenderPose capture_pose(const ArenaState& state)
+{
+    RenderPose pose;
+    pose.positions = state.positions;
+    for (const auto& [id, aim] : state.aims)
+    {
+        if (state.positions.count(id) != 0)
+            pose.aims.emplace(id, aim);
+    }
+    for (const auto& projectile : state.projectiles)
+    {
+        if (projectile.id)
+            pose.projectiles.emplace(*projectile.id, projectile.position);
+    }
+    return pose;
+}
+
+constexpr float basicProjectileSpeed = 1200.f; // 60 world units per 50 ms server tick
+
+sf::Vector2f predicted_shot_position(const LocalShotPrediction& shot,
+                                    SnapshotInterpolator::Clock::time_point now)
+{
+    const float elapsed = std::chrono::duration<float>(now - shot.firedAt).count();
+    return shot.origin + shot.direction * (basicProjectileSpeed * elapsed);
+}
+
+std::vector<sf::Vector2f> reconcile_local_shots(ArenaState& state, RenderPose& pose,
+                                               int localId, SnapshotInterpolator::Clock::time_point now)
+{
+    std::vector<sf::Vector2f> pending;
+    if (state.phase != "PLAYING" || state.visionObscured)
+    {
+        state.localShots.clear();
+        return pending;
+    }
+
+    // Local basic projectiles use the newest server position plus at most one
+    // tick of visual travel, instead of the remote-entity interpolation delay.
+    const float sinceSnapshot = std::clamp(
+        std::chrono::duration<float>(now - state.lastSnapshotReceived).count(), 0.f, .05f);
+    for (const auto& shot : state.projectiles)
+    {
+        if (shot.ownerId != localId || shot.shotId == 0 || !shot.id)
+            continue;
+
+        const auto authoritative = shot.position + shot.direction * (basicProjectileSpeed * sinceSnapshot);
+        auto position = authoritative;
+        const auto found = std::find_if(state.localShots.begin(), state.localShots.end(),
+            [&](const LocalShotPrediction& prediction) { return prediction.shotId == shot.shotId; });
+        if (found != state.localShots.end())
+        {
+            if (!found->correctionAt)
+            {
+                found->correction = predicted_shot_position(*found, now) - authoritative;
+                found->correctionAt = now;
+            }
+            const float fraction = std::clamp(
+                std::chrono::duration<float>(now - *found->correctionAt).count() / .08f, 0.f, 1.f);
+            position += found->correction * (1.f - fraction);
+        }
+        pose.projectiles[*shot.id] = position;
+    }
+
+    for (auto it = state.localShots.begin(); it != state.localShots.end();)
+    {
+        const bool confirmed = std::any_of(state.projectiles.begin(), state.projectiles.end(),
+            [&](const RenderedProjectile& shot) {
+                return shot.ownerId == localId && shot.shotId == it->shotId;
+            });
+        if (!confirmed && (it->shotId <= state.processedShotId ||
+                          now - it->firedAt > std::chrono::milliseconds(350)))
+        {
+            it = state.localShots.erase(it);
+            continue;
+        }
+        if (!confirmed)
+        {
+            const auto position = predicted_shot_position(*it, now);
+            if (position.x >= 0.f && position.x <= state.arenaSize.x &&
+                position.y >= 0.f && position.y <= state.arenaSize.y)
+                pending.push_back(position);
+        }
+        ++it;
+    }
+    return pending;
+}
 
 struct MovementKeys {
     bool up = false;
@@ -174,36 +291,59 @@ struct MovementKeys {
     }
 };
 
+class ConnectionLost : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 void send_message(int fd, const std::string& type, const Json& payload)
 {
     if (!send_frame(fd, encode(make_message(type, payload).dump())))
-        throw std::runtime_error("Could not send " + type);
+        throw ConnectionLost("Could not send " + type);
 }
 
 void apply_room_state(ArenaState& state, const Json& payload, int localId)
 {
     const auto previousPhase = state.phase;
+    const int previousRoom = state.roomId;
     state.phase = payload.at("state").get<std::string>();
     state.roomId = payload.at("room_id").get<int>();
     const auto& players = payload.at("players");
     state.roomPlayers = players.size();
+    state.offlinePlayers = 0;
+    state.roomCapacity = payload.value("player_count", std::size_t{2});
+    state.teamMode = payload.value("mode", "FFA") == "TEAM";
+    state.teams.clear();
+    state.localTeam = -1;
     state.confirmed = false;
-    state.opponentConfirmed = false;
+    state.confirmedPlayers = 0;
     state.rematchAvailable = payload.value("rematch_available", false);
     state.rematchReady = false;
     for (const auto& player : players)
     {
-        if (player.at("id") == localId)
+        const bool confirmed = player.at("confirmed").get<bool>();
+        if (!player.value("connected", true))
+            ++state.offlinePlayers;
+        const int id = player.at("id").get<int>();
+        const int team = player.value("team", -1);
+        state.teams[id] = team;
+        state.confirmedPlayers += confirmed ? 1 : 0;
+        if (id == localId)
         {
-            state.confirmed = player.at("confirmed").get<bool>();
+            state.localTeam = team;
+            state.confirmed = confirmed;
             state.rematchReady = player.value("rematch_ready", false);
         }
-        else
-            state.opponentConfirmed = player.at("confirmed").get<bool>();
     }
 
-    if (state.phase != previousPhase)
+    if (state.phase != previousPhase || state.roomId != previousRoom)
+    {
+        state.localShots.clear();
+        state.processedShotId = 0;
+        state.nextPredictedFire = {};
         state.error.clear();
+        state.lobbyActionPending = false;
+    }
 
     if (state.phase == "WAITING" ||
         (state.phase == "SELECTING" && previousPhase == "FINISHED"))
@@ -232,6 +372,7 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
     state.skillCooldowns = {};
     state.combatEnded = false;
     state.winner.reset();
+    state.winnerTeam.reset();
     state.aims.clear();
     state.surfingPlayers.clear();
     const auto& game = payload.at("game");
@@ -243,6 +384,8 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
 
     if (game.contains("winner_id") && !game.at("winner_id").is_null())
         state.winner = game.at("winner_id").get<int>();
+    if (game.contains("winner_team") && !game.at("winner_team").is_null())
+        state.winnerTeam = game.at("winner_team").get<int>();
     const auto& arena = game.at("arena");
     state.arenaSize = {arena.at("width").get<float>(), arena.at("height").get<float>()};
     state.playerRadius = arena.value("player_radius", 15.f);
@@ -255,9 +398,13 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
         if (player.value("surfing", false))
             state.surfingPlayers.insert(id);
         state.hp[id] = player.at("hp").get<int>();
+        state.teams[id] = player.value("team", -1);
+        if (id == localId)
+            state.localTeam = state.teams[id];
         state.maxHp[id] = player.at("max_hp").get<int>();
         if (id == localId)
         {
+            state.processedShotId = player.value("processed_shot_id", std::uint64_t{0});
             const auto first = player.at("first").get<std::string>();
             const auto second = player.at("second").get<std::string>();
             const bool steam = (first == "FIRE" && second == "WATER")
@@ -295,14 +442,15 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
 }
 
 bool receive_updates(int fd, std::vector<unsigned char>& buffer,
-                     ArenaState& state, int localId)
+                     ArenaState& state, SnapshotInterpolator& interpolation,
+                     int localId, bool& gotPong)
 {
     unsigned char chunk[4096];
     const auto count = recv(fd, chunk, sizeof(chunk), MSG_DONTWAIT);
     if (count == 0)
         return false;
     if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-        throw std::runtime_error("Could not receive server data");
+        return false;
     if (count > 0)
         buffer.insert(buffer.end(), chunk, chunk + count);
 
@@ -313,8 +461,35 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
         const auto& type = message.at("type");
         const auto& payload = message.at("payload");
 
-        if (type == "ROOM_STATE")
+        if (type == "PONG")
+            gotPong = true;
+        else if (type == "LOBBY_STATE")
+        {
+            const auto lobbyState = payload.at("state").get<std::string>();
+            if (lobbyState != "IDLE" && lobbyState != "QUEUED")
+                throw std::runtime_error("Unknown lobby state");
+
+            // Discard the previous room's rendering, selections and skill state.
+            state = ArenaState{};
+            interpolation.reset();
+            state.lobbyEnabled = true;
+            state.matchSize = std::clamp(payload.value("player_count", 2), 2, 4);
+            state.teamMode = payload.value("mode", "FFA") == "TEAM";
+            state.phase = lobbyState == "IDLE" ? "LOBBY" : "QUEUED";
+            if (payload.value("reason", "") == "OPPONENT_LEFT")
+                state.error = "Opponent left the match";
+        }
+        else if (type == "ROOM_STATE")
+        {
+            const bool wasPlaying = state.phase == "PLAYING";
+            const int previousRoom = state.roomId;
             apply_room_state(state, payload, localId);
+            if (state.phase != "PLAYING" || !wasPlaying || previousRoom != state.roomId)
+                interpolation.reset();
+            if (state.phase == "PLAYING" && !payload.at("game").is_null())
+                interpolation.push(payload.at("game").at("tick").get<std::uint64_t>(),
+                                   capture_pose(state), SnapshotInterpolator::Clock::now());
+        }
         else if (type == "GAME_SNAPSHOT" && state.phase == "PLAYING")
         {
             state.visionObscured = payload.value("vision_obscured", false);
@@ -358,6 +533,7 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                 }
             }
             state.positions.clear();
+            state.aims.clear();
             state.flames.clear();
             state.healingEffects.clear();
             state.surfingPlayers.clear();
@@ -387,8 +563,13 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
             {
                 const int id = player.at("id").get<int>();
                 state.positions[id] = {player.at("x").get<float>(), player.at("y").get<float>()};
+                if (player.contains("team"))
+                    state.teams[id] = player.at("team").get<int>();
                 if (id == localId)
+                {
                     state.mudSlowTicks = player.value("mud_slow_ticks", 0u);
+                    state.processedShotId = player.value("processed_shot_id", std::uint64_t{0});
+                }
                 if (id == localId && player.contains("cooldowns"))
                 {
                     const auto& cooldowns = player.at("cooldowns");
@@ -442,19 +623,32 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                         blade = VisibleWindBlade{{aim.at("x").get<float>(), aim.at("y").get<float>()},
                                                  projectile.at("radius").get<float>()};
                     }
+                    sf::Vector2f direction{};
+                    if (projectile.contains("aim"))
+                        direction = {projectile.at("aim").at("x").get<float>(),
+                                     projectile.at("aim").at("y").get<float>()};
                     state.projectiles.push_back({
                         {projectile.at("x").get<float>(), projectile.at("y").get<float>()},
                         kind != "BASIC",
                         color,
                         outline,
                         blade,
+                        projectile.contains("id")
+                            ? std::optional{projectile.at("id").get<std::uint64_t>()} : std::nullopt,
+                        projectile.value("owner_id", -1),
+                        projectile.value("shot_id", std::uint64_t{0}),
+                        direction,
                     });
                 }
             }
+            state.lastSnapshotReceived = SnapshotInterpolator::Clock::now();
+            interpolation.push(payload.at("tick").get<std::uint64_t>(), capture_pose(state),
+                               state.lastSnapshotReceived);
         }
         else if (type == "ERROR")
         {
             state.confirmationPending = false;
+            state.lobbyActionPending = false;
             state.error = payload.at("message").get<std::string>();
         }
     }
@@ -536,6 +730,60 @@ void handle_selection_click(int fd, ArenaState& state, const SelectionLayout& la
         confirm_selection(fd, state);
 }
 
+sf::FloatRect lobby_button(sf::Vector2f size)
+{
+    return {{(size.x - 260.f) / 2.f, 286.f}, {260.f, 56.f}};
+}
+
+sf::FloatRect lobby_mode_button(sf::Vector2f size, int index)
+{
+    constexpr float width = 140.f;
+    constexpr float gap = 12.f;
+    const float left = (size.x - (4.f * width + 3.f * gap)) / 2.f;
+    return {{left + static_cast<float>(index) * (width + gap), 224.f}, {width, 44.f}};
+}
+
+void select_lobby_mode(ArenaState& state, int index)
+{
+    state.teamMode = index == 3;
+    state.matchSize = state.teamMode ? 4 : index + 2;
+}
+
+sf::Color team_color(int team)
+{
+    return team == 0 ? sf::Color(115, 216, 242) : sf::Color(251, 183, 100);
+}
+
+std::string result_text(const ArenaState& state, int localId)
+{
+    if (!state.combatEnded)
+        return "Opponent disconnected";
+    if (state.teamMode)
+    {
+        if (!state.winnerTeam)
+            return "Draw";
+        return *state.winnerTeam == state.localTeam ? "Your team wins" : "Your team loses";
+    }
+    return !state.winner ? "Draw" : (*state.winner == localId ? "You win" : "You lose");
+}
+
+bool local_alive(const ArenaState& state, int localId)
+{
+    const auto player = state.hp.find(localId);
+    return player != state.hp.end() && player->second > 0;
+}
+
+void request_lobby_action(int fd, ArenaState& state, const char* type)
+{
+    if (state.lobbyActionPending)
+        return;
+    const auto payload = std::string(type) == "MATCHMAKE"
+        ? Json{{"player_count", state.matchSize}, {"mode", state.teamMode ? "TEAM" : "FFA"}} : Json::object();
+    send_message(fd, type, payload);
+    state.lobbyActionPending = true;
+    state.error.clear();
+}
+
 std::string skill_label(const ArenaState& state, std::size_t slot)
 {
     const auto& element = state.skillElements[slot];
@@ -554,11 +802,25 @@ std::string skill_label(const ArenaState& state, std::size_t slot)
 
 std::string window_title(const ArenaState& state, int localId)
 {
-    const auto label = "Elemental Arena | Room " + std::to_string(state.roomId) + " | ";
+    const auto label = state.roomId == 0 ? std::string("Elemental Arena | Lobby | ")
+        : "Elemental Arena | Room " + std::to_string(state.roomId) + " | ";
+    if (state.phase == "RECONNECTING")
+        return label + "Reconnecting (" + std::to_string(state.reconnectSeconds) + "s)";
+    if (state.phase == "DISCONNECTED")
+        return label + "Connection lost | Esc to close";
     if (!state.error.empty())
         return label + state.error;
+    if (state.phase == "LOBBY")
+        return label + "Enter to find match | Esc to disconnect";
+    if (state.phase == "QUEUED")
+        return label + (state.teamMode ? "Searching for 2v2" : "Searching for " +
+            std::to_string(state.matchSize) + " players") + " | Esc to cancel";
+    if (state.phase == "CONNECTING")
+        return label + "Connecting";
     if (state.phase == "PLAYING")
     {
+        if (!local_alive(state, localId))
+            return label + "Eliminated | Waiting for result | Esc lobby";
         const bool surfing = state.surfingPlayers.count(localId) > 0;
         std::string title = label + (surfing ? "Mouse to steer | LMB fire | F3" : "WASD | LMB fire | F3");
         constexpr std::array<const char*, 3> skillLabels{" | Q ", " | E ", " | R "};
@@ -574,20 +836,26 @@ std::string window_title(const ArenaState& state, int localId)
         }
         if (state.mudSlowTicks > 0)
             title += " | Slowed";
+        if (state.offlinePlayers > 0)
+            title += " | " + std::to_string(state.offlinePlayers) + " reconnecting";
+        if (state.lobbyEnabled)
+            title += " | Esc lobby";
         return title;
     }
     if (state.phase == "FINISHED")
     {
         if (!state.combatEnded)
-            return label + "Opponent disconnected | Esc to leave";
-        const auto result = !state.winner ? "Draw" : (*state.winner == localId ? "You win" : "You lose");
+            return label + (state.lobbyEnabled ? "Opponent disconnected | Esc lobby"
+                                              : "Opponent disconnected | Esc to leave");
+        const auto result = result_text(state, localId);
         std::string title = label + result;
         if (state.rematchAvailable)
             title += state.rematchReady ? " | Waiting for opponent" : " | Enter rematch";
-        return title + " | Esc to leave";
+        return title + (state.lobbyEnabled ? " | Esc lobby" : " | Esc to leave");
     }
     if (state.phase != "SELECTING")
-        return label + "Waiting for players (" + std::to_string(state.roomPlayers) + "/2)";
+        return label + "Waiting for players (" + std::to_string(state.roomPlayers) + "/" +
+            std::to_string(state.roomCapacity) + ")";
     if (state.confirmed || state.confirmationPending)
         return label + "Waiting for confirmation";
 
@@ -835,8 +1103,8 @@ void draw_earth_spike(sf::RenderTarget& window, const VisibleEarthSpike& spike)
     window.draw(rocks.data(), rocks.size(), sf::PrimitiveType::Triangles);
 }
 
-void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
-               const sf::View& view, const std::optional<sf::Vector2f>& localAim, bool showHitboxes)
+void draw_game(sf::RenderTarget& window, const ArenaState& state, const RenderPose& pose,
+               const std::vector<sf::Vector2f>& pendingShots, int localId, const sf::View& view, const std::optional<sf::Vector2f>& localAim, bool showHitboxes)
 {
     window.setView(view);
 
@@ -917,15 +1185,22 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
 
     for (const auto& shot : state.projectiles)
     {
+        auto position = shot.position;
+        if (shot.id)
+        {
+            const auto rendered = pose.projectiles.find(*shot.id);
+            if (rendered != pose.projectiles.end())
+                position = rendered->second;
+        }
         if (shot.blade)
         {
-            draw_wind_blade(window, shot.position, *shot.blade);
+            draw_wind_blade(window, position, *shot.blade);
             continue;
         }
         const float radius = shot.skill ? state.fireballRadius : state.projectileRadius;
         sf::CircleShape projectile(radius);
         projectile.setOrigin({radius, radius});
-        projectile.setPosition(shot.position);
+        projectile.setPosition(position);
         projectile.setFillColor(shot.color);
         if (shot.outline)
         {
@@ -935,24 +1210,37 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
         window.draw(projectile);
     }
 
-    for (const auto& [id, flame] : state.flames)
-        draw_flame(window, state.positions.at(id), flame);
-    for (const auto& [id, remaining] : state.healingEffects)
-        draw_heal(window, state.positions.at(id), remaining, state.playerRadius);
-
-    for (const auto& [id, position] : state.positions)
+    for (const auto& position : pendingShots)
     {
-        const auto aim = state.aims.find(id);
+        sf::CircleShape projectile(state.projectileRadius);
+        projectile.setOrigin({state.projectileRadius, state.projectileRadius});
+        projectile.setPosition(position);
+        projectile.setFillColor(sf::Color(255, 234, 136));
+        window.draw(projectile);
+    }
+
+    for (const auto& [id, flame] : state.flames)
+        draw_flame(window, pose.positions.at(id), flame);
+    for (const auto& [id, remaining] : state.healingEffects)
+        draw_heal(window, pose.positions.at(id), remaining, state.playerRadius);
+
+    for (const auto& [id, position] : pose.positions)
+    {
+        const auto aim = pose.aims.find(id);
         const auto direction = id == localId && localAim ? localAim
-            : (aim != state.aims.end() ? std::optional{aim->second} : std::nullopt);
+            : (aim != pose.aims.end() ? std::optional{aim->second} : std::nullopt);
         if (direction && state.surfingPlayers.count(id) > 0)
             draw_surf(window, position, *direction, state.playerRadius);
 
         sf::CircleShape player(state.playerRadius);
         player.setOrigin({state.playerRadius, state.playerRadius});
         player.setPosition(position);
-        player.setFillColor(id == localId ? sf::Color(115, 216, 242) : sf::Color(251, 183, 100));
-        if (showHitboxes)
+        const bool eliminated = state.hp.at(id) <= 0;
+        const auto team = state.teams.find(id);
+        const auto color = state.teamMode && team != state.teams.end() && team->second >= 0
+            ? team_color(team->second) : id == localId ? sf::Color(115, 216, 242) : sf::Color(251, 183, 100);
+        player.setFillColor(eliminated ? sf::Color(86, 94, 105) : color);
+        if (showHitboxes || (state.teamMode && id == localId))
         {
             player.setOutlineColor(sf::Color::White);
             player.setOutlineThickness(-2.f);
@@ -973,7 +1261,7 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, int localId,
         bar.setFillColor(sf::Color(109, 222, 157));
         window.draw(bar);
 
-        if (!direction)
+        if (!direction || eliminated)
             continue;
 
         const std::array<sf::Vertex, 2> line{
@@ -996,14 +1284,82 @@ void draw_label(sf::RenderTarget& window, const sf::Font& font, const std::strin
     window.draw(text);
 }
 
-void draw_lobby(sf::RenderTarget& window, const sf::Font& font, const ArenaState& state)
+void draw_lobby(sf::RenderTarget& window, const sf::Font& font, const ArenaState& state,
+                sf::Vector2f mouse)
 {
-    const float center = window.getDefaultView().getSize().x / 2.f;
-    draw_label(window, font, "Waiting for an opponent", 32u, {center, 202.f}, sf::Color::White);
-    const auto status = state.roomId == 0 ? std::string("Joining room")
-        : "Room " + std::to_string(state.roomId) + "  /  " + std::to_string(state.roomPlayers) + " of 2 players";
-    draw_label(window, font, status, 18u, {center, 255.f}, sf::Color(158, 181, 205));
-    draw_label(window, font, "Esc  /  Leave", 15u, {center, 360.f}, sf::Color(179, 190, 207));
+    const auto size = window.getDefaultView().getSize();
+    const float center = size.x / 2.f;
+    const sf::Color muted(158, 181, 205);
+    const bool idle = state.phase == "LOBBY";
+    const bool queued = state.phase == "QUEUED";
+
+    if (idle || queued)
+    {
+        draw_label(window, font, "Elemental Arena", 40u, {center, 132.f}, sf::Color::White);
+        for (std::size_t i = 0; i < elementColors.size(); ++i)
+        {
+            sf::CircleShape marker(8.f);
+            marker.setOrigin({8.f, 8.f});
+            marker.setPosition({center + (static_cast<float>(i) - 1.5f) * 32.f, 183.f});
+            marker.setFillColor(elementColors[i]);
+            window.draw(marker);
+        }
+
+        if (idle)
+        {
+            draw_label(window, font, "Choose game mode", 19u, {center, 207.f}, muted);
+            constexpr std::array<const char*, 4> labels{"1v1", "3-player FFA", "4-player FFA", "2v2 Teams"};
+            const int selected = state.teamMode ? 3 : state.matchSize - 2;
+            for (int index = 0; index < 4; ++index)
+            {
+                const auto modeBounds = lobby_mode_button(size, index);
+                sf::RectangleShape modeButton(modeBounds.size);
+                modeButton.setPosition(modeBounds.position);
+                modeButton.setFillColor(index == selected ? sf::Color(52, 105, 132)
+                    : modeBounds.contains(mouse) ? sf::Color(40, 55, 71) : sf::Color(25, 36, 49));
+                modeButton.setOutlineThickness(-1.f);
+                modeButton.setOutlineColor(index == selected ? sf::Color(136, 222, 235)
+                                                                  : sf::Color(69, 81, 97));
+                window.draw(modeButton);
+                draw_label(window, font, labels[index], 17u,
+                           modeBounds.position + modeBounds.size / 2.f, sf::Color::White);
+            }
+        }
+        else
+            draw_label(window, font, state.teamMode ? "Searching for 2v2"
+                       : "Searching for " + std::to_string(state.matchSize) + " players",
+                       23u, {center, 235.f}, muted);
+
+        const auto bounds = lobby_button(size);
+        sf::RectangleShape button(bounds.size);
+        button.setPosition(bounds.position);
+        button.setFillColor(state.lobbyActionPending ? sf::Color(37, 48, 60)
+            : bounds.contains(mouse) ? sf::Color(56, 111, 142) : sf::Color(38, 83, 110));
+        button.setOutlineThickness(-1.f);
+        button.setOutlineColor(sf::Color(112, 174, 199));
+        window.draw(button);
+        const auto label = state.lobbyActionPending ? "Waiting for server"
+            : idle ? "Find match" : "Cancel search";
+        draw_label(window, font, label, 21u, bounds.position + bounds.size / 2.f, sf::Color::White);
+
+        draw_label(window, font, idle ? "Enter  /  Find match     Esc  /  Disconnect"
+                                      : "Esc  /  Cancel search",
+                   15u, {center, 380.f}, muted);
+        if (!state.error.empty())
+            draw_label(window, font, state.error, 16u, {center, 425.f}, sf::Color(240, 160, 131));
+        return;
+    }
+
+    draw_label(window, font, state.phase == "CONNECTING" ? "Connecting to server"
+        : "Waiting for an opponent", 32u, {center, 202.f}, sf::Color::White);
+    if (state.roomId != 0)
+    {
+        const auto status = "Room " + std::to_string(state.roomId) + "  /  "
+            + std::to_string(state.roomPlayers) + " of " + std::to_string(state.roomCapacity) + " players";
+        draw_label(window, font, status, 18u, {center, 255.f}, muted);
+    }
+    draw_label(window, font, state.lobbyEnabled ? "Esc  /  Lobby" : "Esc  /  Leave",
+               15u, {center, 360.f}, muted);
 }
 
 void draw_selection(sf::RenderTarget& window, const sf::Font* font, const ArenaState& state,
@@ -1014,7 +1370,12 @@ void draw_selection(sf::RenderTarget& window, const sf::Font* font, const ArenaS
     const bool locked = state.confirmed || state.confirmationPending;
     if (font)
     {
-        draw_label(window, *font, "Choose two elements", 34u, {center, 74.f}, sf::Color::White);
+        if (state.teamMode)
+            draw_label(window, *font, state.localTeam == 0 ? "Choose two elements | Blue team"
+                                                          : "Choose two elements | Gold team",
+                       30u, {center, 74.f}, team_color(state.localTeam));
+        else
+            draw_label(window, *font, "Choose two elements", 34u, {center, 74.f}, sf::Color::White);
         draw_label(window, *font, "First pick is Q, second pick is E. R combines both.",
                    17u, {center, 124.f}, muted);
     }
@@ -1052,11 +1413,13 @@ void draw_selection(sf::RenderTarget& window, const sf::Font* font, const ArenaS
     if (!font)
         return;
 
+    const auto readyText = std::to_string(state.confirmedPlayers) + "/" +
+        std::to_string(state.roomCapacity) + " ready" +
+        (state.offlinePlayers > 0 ? " / " + std::to_string(state.offlinePlayers) + " reconnecting" : "");
     const auto status = !state.error.empty() ? state.error
-        : state.confirmed ? "Waiting for opponent"
+        : state.confirmed ? "Waiting for players  /  " + readyText
         : state.confirmationPending ? "Confirming selection"
-        : state.opponentConfirmed ? "Opponent is ready"
-        : "Click a card or press 1-4";
+        : readyText + "  /  Click a card or press 1-4";
     draw_label(window, *font, status, 17u, {center, 348.f}, muted);
 
     const bool enabled = can_confirm_selection(state);
@@ -1069,6 +1432,8 @@ void draw_selection(sf::RenderTarget& window, const sf::Font* font, const ArenaS
     const auto label = state.confirmed ? "Confirmed" : state.confirmationPending ? "Confirming..." : "Confirm  /  Enter";
     draw_label(window, *font, label, 18u, bounds.position + bounds.size / 2.f,
                enabled ? sf::Color(19, 26, 34) : muted);
+    if (state.lobbyEnabled)
+        draw_label(window, *font, "Esc  /  Lobby", 15u, {center, 477.f}, muted);
 }
 
 void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaState& state, int localId)
@@ -1141,22 +1506,21 @@ void draw_result(sf::RenderWindow& window, const sf::Font& font, const ArenaStat
     panel.setOutlineColor(sf::Color(111, 139, 174));
     window.draw(panel);
 
-    std::string result = "Opponent disconnected";
-    if (state.combatEnded)
-        result = !state.winner ? "Draw" : (*state.winner == localId ? "You win" : "You lose");
+    const auto result = result_text(state, localId);
     draw_label(window, font, result, 30u, {center.x, center.y - 31.f}, sf::Color::White);
     if (state.rematchAvailable)
     {
         draw_label(window, font, state.rematchReady ? "Waiting for opponent" : "Enter  /  Rematch",
                    20u, {center.x, center.y + 14.f}, sf::Color(136, 222, 235));
     }
-    draw_label(window, font, "Esc  /  Leave", 16u,
+    draw_label(window, font, state.lobbyEnabled ? "Esc  /  Lobby" : "Esc  /  Leave", 16u,
                {center.x, center.y + 49.f}, sf::Color(179, 190, 207));
 }
 
 } // namespace
 
-void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& receiveBuffer)
+void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& receiveBuffer,
+                      const std::string& serverIp, const std::string& resumeToken, int graceMs)
 {
     sf::RenderWindow window(sf::VideoMode({920u, 520u}), "Elemental Arena",
                             sf::Style::Titlebar | sf::Style::Close);
@@ -1167,6 +1531,7 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
     const bool hasInterfaceFont = load_interface_font(interfaceFont);
 
     ArenaState state;
+    SnapshotInterpolator interpolation;
     MovementKeys keys;
     sf::Vector2i lastDirection{};
     std::optional<sf::Vector2f> lastAim;
@@ -1174,110 +1539,276 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
     bool showHitboxes = false;
     const auto selectionLayout = selection_layout(window.getDefaultView().getSize());
 
+    using Clock = std::chrono::steady_clock;
+    auto lastPong = Clock::now();
+    auto nextPing = lastPong;
+    Clock::time_point retryDeadline{};
+    Clock::time_point nextRetry{};
+    std::uint64_t pingNonce = 0;
+    std::uint64_t nextShotId = 1;
+
+    const auto begin_reconnect = [&] {
+        if (serverFd != -1)
+            close(serverFd);
+        serverFd = -1;
+        receiveBuffer.clear();
+        interpolation.reset();
+        state.localShots.clear();
+        state.nextPredictedFire = {};
+        keys = MovementKeys{};
+        lastDirection = {};
+        lastAim.reset();
+        state.lobbyActionPending = false;
+        state.confirmationPending = false;
+        state.error.clear();
+        if (resumeToken.empty())
+        {
+            state.phase = "DISCONNECTED";
+            state.error = "Connection lost";
+            return;
+        }
+        state.phase = "RECONNECTING";
+        const auto now = Clock::now();
+        retryDeadline = now + std::chrono::milliseconds(graceMs);
+        nextRetry = now;
+        state.reconnectSeconds = (graceMs + 999) / 1000;
+    };
+
     while (window.isOpen())
     {
-        if (!receive_updates(serverFd, receiveBuffer, state, localId))
-            return;
+        const auto now = Clock::now();
+        if (serverFd == -1 && state.phase == "RECONNECTING")
+        {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(retryDeadline - now).count();
+            state.reconnectSeconds = static_cast<int>(std::max<std::int64_t>(0, (remaining + 999) / 1000));
+            if (now >= retryDeadline)
+            {
+                state.phase = "DISCONNECTED";
+                state.error = "Reconnect time expired";
+            }
+            else if (now >= nextRetry)
+            {
+                auto attempt = try_resume_connection(serverIp, localId, resumeToken);
+                nextRetry = Clock::now() + std::chrono::seconds(1);
+                if (attempt.fd != -1)
+                {
+                    serverFd = attempt.fd;
+                    receiveBuffer = std::move(attempt.buffer);
+                    state.phase = "CONNECTING";
+                    lastPong = nextPing = Clock::now();
+                }
+                else if (attempt.rejected)
+                {
+                    state.phase = "DISCONNECTED";
+                    state.error = attempt.detail;
+                }
+            }
+        }
 
-        const auto localPlayer = state.positions.find(localId);
-        const auto view = localPlayer == state.positions.end()
+        if (serverFd != -1)
+        {
+            try
+            {
+                bool gotPong = false;
+                if (!receive_updates(serverFd, receiveBuffer, state, interpolation, localId, gotPong))
+                    throw ConnectionLost("Server disconnected");
+                if (gotPong)
+                    lastPong = Clock::now();
+
+                if (!resumeToken.empty())
+                {
+                    const auto heartbeatNow = Clock::now();
+                    if (heartbeatNow - lastPong >= std::chrono::seconds(5))
+                        throw ConnectionLost("Heartbeat timed out");
+                    if (heartbeatNow >= nextPing)
+                    {
+                        send_message(serverFd, "PING", {{"nonce", ++pingNonce}});
+                        nextPing = heartbeatNow + std::chrono::seconds(1);
+                    }
+                }
+            }
+            catch (const ConnectionLost&)
+            {
+                begin_reconnect();
+            }
+        }
+
+        auto pose = state.phase == "PLAYING" && !interpolation.empty()
+            ? interpolation.render(SnapshotInterpolator::Clock::now()) : capture_pose(state);
+        const auto localPlayer = pose.positions.find(localId);
+        const auto view = localPlayer == pose.positions.end()
             ? std::nullopt : std::optional{player_view(localPlayer->second, window.getSize())};
 
-        while (const auto event = window.pollEvent())
+        std::optional<sf::Vector2f> localAim;
+        try
         {
-            const auto* pressed = event->getIf<sf::Event::KeyPressed>();
-            if (event->is<sf::Event::Closed>() || (pressed && pressed->code == Key::Escape))
+            while (const auto event = window.pollEvent())
             {
-                send_message(serverFd, "LEAVE", Json::object());
-                return;
-            }
-
-            if (event->is<sf::Event::FocusLost>())
-                keys = MovementKeys{};
-            if (pressed)
-            {
-                keys.set(pressed->code, true);
-                if (state.phase == "SELECTING")
-                    handle_selection_key(serverFd, state, pressed->code);
-                if (state.phase == "FINISHED" && pressed->code == Key::Enter
-                    && state.rematchAvailable && !state.rematchReady)
+                const auto* pressed = event->getIf<sf::Event::KeyPressed>();
+                if (event->is<sf::Event::Closed>())
                 {
-                    send_message(serverFd, "REMATCH", Json::object());
+                    if (serverFd != -1)
+                        send_frame(serverFd, encode(make_message("LEAVE", Json::object()).dump()));
+                    return;
                 }
-                if (state.phase == "PLAYING" && pressed->code == Key::F3)
-                    showHitboxes = !showHitboxes;
-                if (state.phase == "PLAYING" && window.hasFocus()
-                    && (pressed->code == Key::Q || pressed->code == Key::E || pressed->code == Key::R))
+                if (pressed && pressed->code == Key::Escape)
                 {
-                    const auto pixel = sf::Mouse::getPosition(window);
-                    const auto aim = mouse_aim(window, view, pixel);
+                    if (serverFd == -1)
+                        return;
+                    if (state.lobbyActionPending)
+                        continue;
+
+                    if (state.phase == "QUEUED")
+                        request_lobby_action(serverFd, state, "CANCEL_MATCHMAKE");
+                    else if (state.lobbyEnabled && state.roomId != 0)
+                        request_lobby_action(serverFd, state, "RETURN_TO_LOBBY");
+                    else
+                    {
+                        send_frame(serverFd, encode(make_message("LEAVE", Json::object()).dump()));
+                        return;
+                    }
+                    continue;
+                }
+
+                if (serverFd == -1 || state.phase == "CONNECTING")
+                    continue;
+                if (event->is<sf::Event::FocusLost>())
+                    keys = MovementKeys{};
+                if (pressed)
+                {
+                    keys.set(pressed->code, true);
+                    if (state.lobbyActionPending)
+                        continue;
+                    if (state.phase == "LOBBY")
+                    {
+                        if (pressed->code == Key::Num2)
+                            select_lobby_mode(state, 0);
+                        else if (pressed->code == Key::Num3)
+                            select_lobby_mode(state, 1);
+                        else if (pressed->code == Key::Num4)
+                            select_lobby_mode(state, 2);
+                        else if (pressed->code == Key::T)
+                            select_lobby_mode(state, 3);
+                        else if (pressed->code == Key::Enter)
+                            request_lobby_action(serverFd, state, "MATCHMAKE");
+                    }
+                    if (state.phase == "SELECTING")
+                        handle_selection_key(serverFd, state, pressed->code);
+                    if (state.phase == "FINISHED" && pressed->code == Key::Enter
+                        && state.rematchAvailable && !state.rematchReady)
+                    {
+                        send_message(serverFd, "REMATCH", Json::object());
+                    }
+                    if (state.phase == "PLAYING" && pressed->code == Key::F3)
+                        showHitboxes = !showHitboxes;
+                    if (state.phase == "PLAYING" && local_alive(state, localId) && window.hasFocus()
+                        && (pressed->code == Key::Q || pressed->code == Key::E || pressed->code == Key::R))
+                    {
+                        const auto pixel = sf::Mouse::getPosition(window);
+                        const auto aim = mouse_aim(window, view, pixel);
+                        const auto previousAim = state.aims.find(localId);
+                        if (aim || previousAim != state.aims.end())
+                        {
+                            const auto direction = aim ? *aim : previousAim->second;
+                            const std::size_t slot = pressed->code == Key::Q ? 0 : (pressed->code == Key::E ? 1 : 2);
+                            constexpr std::array<const char*, 3> slotNames{"Q", "E", "R"};
+                            Json payload{
+                                {"slot", slotNames[slot]},
+                                {"aim", {{"x", direction.x}, {"y", direction.y}}},
+                            };
+                            send_message(serverFd, "CAST_SKILL", payload);
+                        }
+                    }
+                }
+                if (const auto* click = event->getIf<sf::Event::MouseButtonPressed>();
+                    click && click->button == sf::Mouse::Button::Left
+                    && window.hasFocus())
+                {
+                    if (state.lobbyActionPending)
+                        continue;
+                    if (state.phase == "LOBBY" || state.phase == "QUEUED")
+                    {
+                        const auto point = window.mapPixelToCoords(click->position, window.getDefaultView());
+                        if (state.phase == "LOBBY")
+                        {
+                            for (int index = 0; index < 4; ++index)
+                            {
+                                if (lobby_mode_button(window.getDefaultView().getSize(), index).contains(point))
+                                    select_lobby_mode(state, index);
+                            }
+                        }
+                        if (lobby_button(window.getDefaultView().getSize()).contains(point))
+                            request_lobby_action(serverFd, state, state.phase == "LOBBY"
+                                ? "MATCHMAKE" : "CANCEL_MATCHMAKE");
+                        continue;
+                    }
+                    if (state.phase == "SELECTING")
+                    {
+                        handle_selection_click(serverFd, state, selectionLayout,
+                            window.mapPixelToCoords(click->position, window.getDefaultView()));
+                        continue;
+                    }
+                    if (state.phase != "PLAYING" || !local_alive(state, localId))
+                        continue;
+
+                    const auto aim = mouse_aim(window, view, click->position);
                     const auto previousAim = state.aims.find(localId);
                     if (aim || previousAim != state.aims.end())
                     {
                         const auto direction = aim ? *aim : previousAim->second;
-                        const std::size_t slot = pressed->code == Key::Q ? 0 : (pressed->code == Key::E ? 1 : 2);
-                        constexpr std::array<const char*, 3> slotNames{"Q", "E", "R"};
-                        Json payload{
-                            {"slot", slotNames[slot]},
+                        const auto shotId = nextShotId++;
+                        send_message(serverFd, "FIRE", {
                             {"aim", {{"x", direction.x}, {"y", direction.y}}},
-                        };
-                        send_message(serverFd, "CAST_SKILL", payload);
+                            {"shot_id", shotId},
+                        });
+                        const auto firedAt = SnapshotInterpolator::Clock::now();
+                        if (!state.visionObscured && localPlayer != pose.positions.end() &&
+                            firedAt >= state.nextPredictedFire)
+                        {
+                            state.localShots.push_back({shotId, localPlayer->second, direction, firedAt,
+                                                        std::nullopt, {}});
+                            // Basic attacks are limited to one shot every five server ticks.
+                            state.nextPredictedFire = firedAt + std::chrono::milliseconds(250);
+                        }
                     }
                 }
+                if (const auto* released = event->getIf<sf::Event::KeyReleased>())
+                    keys.set(released->code, false);
             }
-            if (const auto* click = event->getIf<sf::Event::MouseButtonPressed>();
-                click && click->button == sf::Mouse::Button::Left
-                && window.hasFocus())
+
+            const auto direction = window.hasFocus() ? keys.direction() : sf::Vector2i{};
+            if (serverFd != -1 && state.phase == "PLAYING" && local_alive(state, localId) && !state.lobbyActionPending)
             {
-                if (state.phase == "SELECTING")
+                localAim = mouse_aim(window, view, sf::Mouse::getPosition(window));
+                // Ignore changes smaller than about one degree of rotation.
+                constexpr float minAimChange = 0.01745f;
+                const bool aimChanged = localAim && (!lastAim ||
+                    std::hypot(localAim->x - lastAim->x, localAim->y - lastAim->y) >= minAimChange);
+                if (direction != lastDirection || aimChanged)
                 {
-                    handle_selection_click(serverFd, state, selectionLayout,
-                        window.mapPixelToCoords(click->position, window.getDefaultView()));
-                    continue;
-                }
-                if (state.phase != "PLAYING")
-                    continue;
-
-                const auto aim = mouse_aim(window, view, click->position);
-                const auto previousAim = state.aims.find(localId);
-                if (aim || previousAim != state.aims.end())
-                {
-                    const auto direction = aim ? *aim : previousAim->second;
-                    send_message(serverFd, "FIRE", {
-                        {"aim", {{"x", direction.x}, {"y", direction.y}}}
-                    });
+                    Json input{{"dx", direction.x}, {"dy", direction.y}};
+                    if (localAim)
+                        input["aim"] = {{"x", localAim->x}, {"y", localAim->y}};
+                    send_message(serverFd, "INPUT", input);
+                    lastDirection = direction;
+                    if (localAim)
+                        lastAim = localAim;
                 }
             }
-            if (const auto* released = event->getIf<sf::Event::KeyReleased>())
-                keys.set(released->code, false);
-        }
-
-        const auto direction = window.hasFocus() ? keys.direction() : sf::Vector2i{};
-        std::optional<sf::Vector2f> localAim;
-        if (state.phase == "PLAYING")
-        {
-            localAim = mouse_aim(window, view, sf::Mouse::getPosition(window));
-            // Ignore changes smaller than about one degree of rotation.
-            constexpr float minAimChange = 0.01745f;
-            const bool aimChanged = localAim && (!lastAim ||
-                std::hypot(localAim->x - lastAim->x, localAim->y - lastAim->y) >= minAimChange);
-            if (direction != lastDirection || aimChanged)
+            else
             {
-                Json input{{"dx", direction.x}, {"dy", direction.y}};
-                if (localAim)
-                    input["aim"] = {{"x", localAim->x}, {"y", localAim->y}};
-                send_message(serverFd, "INPUT", input);
-                lastDirection = direction;
-                if (localAim)
-                    lastAim = localAim;
+                lastDirection = {};
+                lastAim.reset();
             }
         }
-        else
+        catch (const ConnectionLost&)
         {
-            lastDirection = {};
-            lastAim.reset();
+            begin_reconnect();
+            localAim.reset();
         }
 
+        const auto pendingShots = reconcile_local_shots(state, pose, localId,
+                                                        SnapshotInterpolator::Clock::now());
         const auto title = window_title(state, localId);
         if (title != lastTitle)
         {
@@ -1285,15 +1816,40 @@ void run_arena_window(int serverFd, int localId, std::vector<unsigned char>& rec
             lastTitle = title;
         }
         window.clear(sf::Color(19, 26, 34));
-        if (state.phase == "WAITING" && hasInterfaceFont)
-            draw_lobby(window, interfaceFont, state);
+        if ((state.phase == "RECONNECTING" || state.phase == "DISCONNECTED") && hasInterfaceFont)
+        {
+            const auto center = sf::Vector2f{window.getSize()} / 2.f;
+            const auto label = state.phase == "RECONNECTING" ? "Reconnecting..." : "Connection lost";
+            draw_label(window, interfaceFont, label, 32u, center - sf::Vector2f{0.f, 35.f}, sf::Color::White);
+            const auto detail = state.phase == "RECONNECTING"
+                ? "Game reserved for " + std::to_string(state.reconnectSeconds) + "s"
+                : state.error;
+            draw_label(window, interfaceFont, detail, 20u, center + sf::Vector2f{0.f, 16.f},
+                       sf::Color(158, 181, 205));
+            draw_label(window, interfaceFont, "Esc  /  Close", 16u,
+                       center + sf::Vector2f{0.f, 65.f}, sf::Color(179, 190, 207));
+        }
+        else if ((state.phase == "LOBBY" || state.phase == "QUEUED" || state.phase == "WAITING"
+            || state.phase == "CONNECTING") && hasInterfaceFont)
+            draw_lobby(window, interfaceFont, state,
+                       window.mapPixelToCoords(sf::Mouse::getPosition(window), window.getDefaultView()));
         else if (state.phase == "SELECTING")
             draw_selection(window, hasInterfaceFont ? &interfaceFont : nullptr, state, selectionLayout,
                            window.mapPixelToCoords(sf::Mouse::getPosition(window), window.getDefaultView()));
         else if (view && (state.phase == "PLAYING" || state.combatEnded))
-            draw_game(window, state, localId, *view, localAim, showHitboxes);
+            draw_game(window, state, pose, pendingShots, localId, *view, localAim, showHitboxes);
         if (hasInterfaceFont && state.phase == "PLAYING")
-            draw_skill_hud(window, interfaceFont, state, localId);
+        {
+            if (local_alive(state, localId))
+                draw_skill_hud(window, interfaceFont, state, localId);
+            else
+                draw_label(window, interfaceFont, "Eliminated  /  Waiting for result  /  Esc lobby",
+                           19u, {window.getSize().x / 2.f, window.getSize().y - hudHeight / 2.f},
+                           sf::Color(179, 190, 207));
+        }
+        if (hasInterfaceFont && state.offlinePlayers > 0 && state.phase == "PLAYING")
+            draw_label(window, interfaceFont, std::to_string(state.offlinePlayers) + " player(s) reconnecting",
+                       16u, {window.getSize().x / 2.f, 52.f}, sf::Color(179, 190, 207));
         if (hasInterfaceFont && state.phase == "FINISHED")
             draw_result(window, interfaceFont, state, localId);
         window.display();

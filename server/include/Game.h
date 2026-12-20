@@ -7,6 +7,24 @@
 #include <vector> // std::vector
 #include <optional> // std::optional
 
+inline constexpr std::size_t maxRoomPlayers = 4;
+
+enum class GameMode { FFA, Team };
+
+inline const char* game_mode_name(GameMode mode)
+{
+    return mode == GameMode::Team ? "TEAM" : "FFA";
+}
+
+// Alternate the four spawn slots so teammates start on the same side.
+inline int team_for_slot(GameMode mode, std::size_t slot)
+{
+    return mode == GameMode::Team ? static_cast<int>(slot % 2) : -1;
+}
+
+template<typename T>
+using PlayerArray = std::array<T, maxRoomPlayers>;
+
 struct Vec2 {
     float x = 0.0f;
     float y = 0.0f;
@@ -25,6 +43,7 @@ struct Flame {
 
 struct GamePlayer {
     int player_id = -1;
+    int team = -1;
     Vec2 position;
     Vec2 aim;
     int hp = 0;
@@ -37,9 +56,15 @@ struct GamePlayer {
     Element second = Element::NONE;
     // Q、E、R 的剩餘冷卻秒數，0 表示就緒。
     std::array<float, 3> cooldowns{};
+    std::uint64_t processedShotId = 0;
 };
 
 using SkillCasts = std::array<std::optional<Vec2>, 3>; // Q, E, R
+
+struct ShotReceipt {
+    std::uint64_t requestId = 0; // ID associated with the pending shot
+    std::uint64_t receivedThrough = 0; // Includes requests rejected by the cooldown
+};
 
 struct Projectile {
     std::size_t ownerIndex;
@@ -48,6 +73,8 @@ struct Projectile {
     Vec2 direction;
     Element secondElement = Element::NONE;
     float distanceTraveled = 0.f;
+    std::uint64_t id = 0;
+    std::uint64_t shotId = 0;
 
     bool is_wind_blade() const
     {
@@ -72,7 +99,7 @@ struct FireWave {
     Vec2 origin;
     Vec2 direction;
     float radius = 0.f;
-    bool hitOpponent = false;
+    PlayerArray<bool> hitPlayers{};
 };
 
 struct MeteorZone {
@@ -119,8 +146,10 @@ public:
     static constexpr std::size_t meteor_count = 5;
     static float meteor_radius();
 
-    explicit Game(const std::array<PlayerSetup, 2>& setup);
-    const std::array<GamePlayer, 2>& players() const { return players_; }
+    explicit Game(const PlayerArray<PlayerSetup>& setup, std::size_t playerCount = 2,
+                  GameMode mode = GameMode::FFA);
+    const std::vector<GamePlayer>& players() const { return players_; }
+    void eliminate_player(int playerId);
     const std::vector<Projectile>& projectiles() const { return projectiles_; }
     const std::vector<SteamCloud>& steam_clouds() const { return steamClouds_; }
     const std::vector<FireWave>& fire_waves() const { return fireWaves_; }
@@ -130,18 +159,20 @@ public:
     bool vision_obscured(std::size_t playerIndex) const;
     bool finished() const;
     std::optional<int> winner() const;
+    std::optional<int> winner_team() const;
     std::uint64_t tick() const { return tick_; }
-    bool advance(const std::array<Vec2, 2>& directions,
-                 const std::array<std::optional<Vec2>, 2>& aims,
-                 const std::array<std::optional<Vec2>, 2>& shots = {},
-                 const std::array<SkillCasts, 2>& casts = {});
+    bool advance(const PlayerArray<Vec2>& directions,
+                 const PlayerArray<std::optional<Vec2>>& aims,
+                 const PlayerArray<std::optional<Vec2>>& shots = {},
+                 const PlayerArray<SkillCasts>& casts = {},
+                 const PlayerArray<ShotReceipt>& receipts = {});
 
 private:
     struct EarthSpikeLine {
         std::size_t ownerIndex;
         Vec2 direction;
         std::vector<EarthSpike> segments;
-        bool hitOpponent = false;
+        PlayerArray<bool> hitPlayers{};
     };
 
     bool advance_flames();
@@ -153,17 +184,21 @@ private:
     void raise_sand_wall(Vec2 position, Vec2 direction, std::uint64_t expireTick);
     Vec2 move_player(Vec2 start, Vec2 displacement) const;
 
-    std::array<GamePlayer, 2> players_{};
-    std::array<std::uint64_t, 2> nextShotTick_{};
-    std::array<std::array<std::uint64_t, SkillCasts{}.size()>, 2> nextSkillTick_{};
+    void clear_inactive_effects();
+    bool is_enemy(std::size_t owner, std::size_t target) const;
+    GameMode mode_;
+    std::vector<GamePlayer> players_;
+    PlayerArray<std::uint64_t> nextShotTick_{};
+    PlayerArray<std::array<std::uint64_t, SkillCasts{}.size()>> nextSkillTick_{};
     std::vector<Projectile> projectiles_;
+    std::uint64_t nextProjectileId_ = 1;
     std::vector<SteamCloud> steamClouds_;
     std::vector<FireWave> fireWaves_;
     std::vector<MeteorZone> meteorZones_;
     std::vector<SandWall> sandWalls_;
     std::vector<EarthSpikeLine> earthSpikeLines_;
-    std::array<unsigned, 2> burnTicks_{};
-    std::array<std::uint64_t, 2> surfUntilTick_{};
-    std::array<bool, 2> surfHit_{};
+    PlayerArray<unsigned> burnTicks_{};
+    PlayerArray<std::uint64_t> surfUntilTick_{};
+    PlayerArray<PlayerArray<bool>> surfHit_{};
     std::uint64_t tick_ = 0;
 };

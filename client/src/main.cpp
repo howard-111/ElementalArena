@@ -13,6 +13,8 @@
 #include <vector>
 #include <limits>       // std::numeric_limits
 #include <sys/select.h>
+#include <fcntl.h> // fcntl, O_NONBLOCK
+#include <utility> // std::move
 
 #include "Framing.h"
 #include "Protocol.h"
@@ -65,7 +67,13 @@ bool read_buffer(int fd, std::vector<unsigned char>& buffer, unsigned char (&chu
     return true;
 }
 
-int receive_welcome(int fd, std::vector<unsigned char>& buffer, unsigned char (&chunk)[4096])
+struct WelcomeInfo {
+    int playerId;
+    std::string resumeToken;
+    int graceMs;
+};
+
+WelcomeInfo receive_welcome(int fd, std::vector<unsigned char>& buffer, unsigned char (&chunk)[4096])
 {
     std::string text;
     if (!read_buffer(fd, buffer, chunk, text))
@@ -88,14 +96,16 @@ int receive_welcome(int fd, std::vector<unsigned char>& buffer, unsigned char (&
     if (!id.is_number_integer() || id.get<double>() < 0
         || id.get<double>() > std::numeric_limits<int>::max())
         throw std::runtime_error("Invalid player_id in WELCOME");
-    return id.get<int>();
+    const auto& payload = message.at("payload");
+    return {id.get<int>(), payload.value("resume_token", std::string{}),
+            payload.value("reconnect_grace_ms", 20000)};
 }
 
 namespace {
 
 constexpr int serverPort = 9000;
 
-int connect_to_server(const char* serverIp)
+int connect_to_server(const char* serverIp, bool quick = false)
 {
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -118,18 +128,45 @@ int connect_to_server(const char* serverIp)
         return -1;
     }
 
-    const auto endpoint = std::string(serverIp) + ":" + std::to_string(serverPort);
-    const auto connectError = "connect to " + endpoint;
-    if (connect(serverFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == -1)
+    if (serverFd >= FD_SETSIZE)
     {
-        std::perror(connectError.c_str());
+        std::cerr << "Cannot monitor server socket\n";
         close(serverFd);
         return -1;
     }
 
-    if (serverFd >= FD_SETSIZE)
+    int flags = 0;
+    if (quick)
     {
-        std::cerr << "Cannot monitor server socket\n";
+        flags = fcntl(serverFd, F_GETFL);
+        if (flags == -1 || fcntl(serverFd, F_SETFL, flags | O_NONBLOCK) == -1)
+        {
+            close(serverFd);
+            return -1;
+        }
+    }
+
+    const auto endpoint = std::string(serverIp) + ":" + std::to_string(serverPort);
+    const auto connectError = "connect to " + endpoint;
+    int result = connect(serverFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    if (quick && result == -1 && errno == EINPROGRESS)
+    {
+        fd_set writable;
+        FD_ZERO(&writable);
+        FD_SET(serverFd, &writable);
+        timeval timeout{0, 250000};
+        if (select(serverFd + 1, nullptr, &writable, nullptr, &timeout) > 0)
+        {
+            int error = 0;
+            socklen_t length = sizeof(error);
+            if (getsockopt(serverFd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0)
+                result = 0;
+        }
+    }
+    if (result == -1 || (quick && fcntl(serverFd, F_SETFL, flags) == -1))
+    {
+        if (!quick)
+            std::perror(connectError.c_str());
         close(serverFd);
         return -1;
     }
@@ -138,9 +175,14 @@ int connect_to_server(const char* serverIp)
     return serverFd;
 }
 
-bool send_hello(int serverFd, const std::string& nickname)
+bool send_hello(int serverFd, const std::string& nickname, bool lobbyMode, bool reconnectEnabled)
 {
-    const auto hello = make_message("HELLO", {{"nickname", nickname}});
+    nlohmann::json payload{{"nickname", nickname}};
+    if (lobbyMode)
+        payload["mode"] = "LOBBY";
+    if (reconnectEnabled)
+        payload["reconnect"] = true;
+    const auto hello = make_message("HELLO", payload);
     const auto frame = encode(hello.dump()); // dump 出 message 字串, frame 是一個 byte array
 
     if (!send_frame(serverFd, frame))
@@ -212,6 +254,20 @@ void run_console(int serverFd, std::vector<unsigned char>& recv_buffer, unsigned
                     }
                     break;
                 }
+                if (line == "match" || line == "match 2" || line == "match 3" || line == "match 4" || line == "match team" ||
+                    line == "cancel" || line == "lobby")
+                {
+                    const bool match = line == "match" || line.compare(0, 6, "match ") == 0;
+                    const auto type = match ? "MATCHMAKE"
+                        : (line == "cancel" ? "CANCEL_MATCHMAKE" : "RETURN_TO_LOBBY");
+                    auto payload = nlohmann::json::object();
+                    if (line == "match team")
+                        payload = {{"player_count", 4}, {"mode", "TEAM"}};
+                    else if (match && line != "match")
+                        payload["player_count"] = line.back() - '0';
+                    if (!send_frame(serverFd, encode(make_message(type, payload).dump())))
+                        throw std::runtime_error("Could not send lobby request");
+                }
                 if (line.compare(0, 7, "signal ") == 0)
                 {
                     const auto message = make_message("DEV_SIGNAL", {{"message", line.substr(7)}});
@@ -250,23 +306,116 @@ void run_console(int serverFd, std::vector<unsigned char>& recv_buffer, unsigned
 
 
 
+#ifdef ARENA_WITH_SFML
+// Bound socket operations during a reconnect attempt so the GUI remains responsive.
+bool set_socket_timeout(int fd, int option, long microseconds)
+{
+    timeval timeout{};
+    timeout.tv_sec = microseconds / 1000000;
+    timeout.tv_usec = microseconds % 1000000;
+    return setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof(timeout)) == 0;
+}
+#endif
+
 } // namespace
+
+#ifdef ARENA_WITH_SFML
+ResumeAttempt try_resume_connection(const std::string& serverIp, int playerId,
+                                    const std::string& token)
+{
+    const int fd = connect_to_server(serverIp.c_str(), true);
+    if (fd == -1)
+        return {};
+
+    ResumeAttempt attempt;
+    // A reconnect handshake uses a fresh framing buffer. No old command is replayed.
+    if (!set_socket_timeout(fd, SO_RCVTIMEO, 350000) ||
+        !set_socket_timeout(fd, SO_SNDTIMEO, 350000) ||
+        !send_frame(fd, encode(make_message("HELLO", {{"resume_token", token}}).dump())))
+    {
+        close(fd);
+        return {};
+    }
+
+    try
+    {
+        unsigned char chunk[4096];
+        std::string text;
+        if (!read_buffer(fd, attempt.buffer, chunk, text))
+        {
+            close(fd);
+            return {};
+        }
+
+        const auto message = parse_message(text);
+        const auto& payload = message.at("payload");
+        if (message.at("type") == "ERROR")
+        {
+            attempt.rejected = true;
+            attempt.detail = payload.value("message", std::string("Reconnect rejected"));
+            close(fd);
+            return attempt;
+        }
+        if (message.at("type") != "WELCOME" ||
+            payload.at("player_id").get<int>() != playerId ||
+            payload.value("resume_token", std::string{}) != token)
+        {
+            attempt.rejected = true;
+            attempt.detail = "Could not restore the same session";
+            close(fd);
+            return attempt;
+        }
+
+        set_socket_timeout(fd, SO_RCVTIMEO, 0);
+        attempt.fd = fd;
+        return attempt;
+    }
+    catch (const std::exception&)
+    {
+        close(fd);
+        return {};
+    }
+}
+#endif
 
 int main(int argc, char* argv[])
 {
-    if (argc < 2 || argc > 3)
+    if (argc < 2 || argc > 4)
     {
-        std::cerr << "Usage: " << argv[0] << " nickname [server-ip]\n";
+        std::cerr << "Usage: " << argv[0] << " nickname [server-ip] [--lobby]\n";
         return 1;
     }
 
-    const char* serverIp = argc == 3 ? argv[2] : "127.0.0.1";
-    const int serverFd = connect_to_server(serverIp);
+#ifdef ARENA_WITH_SFML
+    bool lobbyMode = true;
+    constexpr bool reconnectEnabled = true;
+#else
+    bool lobbyMode = false;
+    constexpr bool reconnectEnabled = false;
+#endif
+    const char* serverIp = "127.0.0.1";
+    bool hasServerIp = false;
+    for (int i = 2; i < argc; ++i)
+    {
+        if (std::string(argv[i]) == "--lobby")
+            lobbyMode = true;
+        else if (!hasServerIp)
+        {
+            serverIp = argv[i];
+            hasServerIp = true;
+        }
+        else
+        {
+            std::cerr << "Usage: " << argv[0] << " nickname [server-ip] [--lobby]\n";
+            return 1;
+        }
+    }
+    int serverFd = connect_to_server(serverIp);
     if (serverFd == -1)
         return 1;
 
     std::signal(SIGPIPE, SIG_IGN);
-    if (!send_hello(serverFd, argv[1]))
+    if (!send_hello(serverFd, argv[1], lobbyMode, reconnectEnabled))
     {
         close(serverFd);
         return 1;
@@ -276,22 +425,28 @@ int main(int argc, char* argv[])
     std::vector<unsigned char> recv_buffer;
     try
     {
-        const int id = receive_welcome(serverFd, recv_buffer, chunk);
+        const auto welcome = receive_welcome(serverFd, recv_buffer, chunk);
 #ifdef ARENA_WITH_SFML
-        run_arena_window(serverFd, id, recv_buffer);
+        set_socket_timeout(serverFd, SO_SNDTIMEO, 350000);
+        run_arena_window(serverFd, welcome.playerId, recv_buffer, serverIp,
+                         welcome.resumeToken, welcome.graceMs);
 #else
-        std::cout << "Joined as player " << id << ". Enter quit to disconnect.\n";
+        std::cout << "Joined as player " << welcome.playerId << ". Enter quit to disconnect.\n";
+        if (lobbyMode)
+            std::cout << "Lobby commands: match 2, match 3, match 4, match team, cancel, lobby, ping, quit.\n";
         run_console(serverFd, recv_buffer, chunk);
 #endif
     }
     catch (const std::exception& e)
     {
         std::cerr << "Login failed: " << e.what() << '\n';
-        close(serverFd);
+        if (serverFd != -1)
+            close(serverFd);
         return 1;
     }
 
-    close(serverFd);
+    if (serverFd != -1)
+        close(serverFd);
     return 0;
 }
 
