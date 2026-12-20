@@ -205,8 +205,7 @@ Game::Game(const PlayerArray<PlayerSetup>& setup, std::size_t playerCount, GameM
 bool Game::advance(const PlayerArray<Vec2>& directions,
                    const PlayerArray<std::optional<Vec2>>& aims,
                    const PlayerArray<std::optional<Vec2>>& shots,
-                   const PlayerArray<SkillCasts>& casts,
-                   const PlayerArray<ShotReceipt>& receipts)
+                   const PlayerArray<SkillCasts>& casts)
 {
     if (finished())
         return false;
@@ -329,17 +328,12 @@ bool Game::advance(const PlayerArray<Vec2>& directions,
     for (std::size_t i = 0; i < players_.size(); ++i)
     {
         auto& player = players_[i];
-        if (receipts[i].receivedThrough > player.processedShotId)
-        {
-            player.processedShotId = receipts[i].receivedThrough;
-            changed = true;
-        }
         if (player.hp <= 0)
             continue;
         if (shots[i] && tick_ >= nextShotTick_[i])
         {
             projectiles_.push_back({i, Element::NONE, players_[i].position, *shots[i],
-                                    Element::NONE, 0.f, nextProjectileId_++, receipts[i].requestId});
+                                    Element::NONE, 0.f, nextProjectileId_++});
             nextShotTick_[i] = tick_ + cooldownTicks;
         }
 

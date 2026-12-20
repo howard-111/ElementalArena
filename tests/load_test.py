@@ -144,7 +144,6 @@ def packets():
         aim = {"x": x, "y": y}
         result.append((
             frame("INPUT", dx=0, dy=1 if y > 0 else -1, aim=aim),
-            frame("FIRE", aim=aim),
             tuple(frame("CAST_SKILL", slot=slot, aim=aim) for slot in ("Q", "E", "R")),
         ))
     return result
@@ -166,10 +165,8 @@ async def drive(bots, input_hz, measurement, driver_lags):
             # The aim changes on every input. Offset each player's pattern.
             action_index = (round_index // max(1, input_hz // 2) * 2
                             + round_index % 2 + bot.index) % len(cached)
-            move, shot, skills = cached[action_index]
+            move, skills = cached[action_index]
             data = move
-            if (round_index + bot.index) % max(1, input_hz // 2) == 0:
-                data += shot
             cycle = (round_index + bot.index) % (3 * input_hz)
             if cycle in (0, input_hz, 2 * input_hz):
                 data += skills[cycle // input_hz]

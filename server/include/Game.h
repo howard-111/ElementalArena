@@ -56,15 +56,9 @@ struct GamePlayer {
     Element second = Element::NONE;
     // Q、E、R 的剩餘冷卻秒數，0 表示就緒。
     std::array<float, 3> cooldowns{};
-    std::uint64_t processedShotId = 0;
 };
 
 using SkillCasts = std::array<std::optional<Vec2>, 3>; // Q, E, R
-
-struct ShotReceipt {
-    std::uint64_t requestId = 0; // ID associated with the pending shot
-    std::uint64_t receivedThrough = 0; // Includes requests rejected by the cooldown
-};
 
 struct Projectile {
     std::size_t ownerIndex;
@@ -74,7 +68,6 @@ struct Projectile {
     Element secondElement = Element::NONE;
     float distanceTraveled = 0.f;
     std::uint64_t id = 0;
-    std::uint64_t shotId = 0;
 
     bool is_wind_blade() const
     {
@@ -161,11 +154,11 @@ public:
     std::optional<int> winner() const;
     std::optional<int> winner_team() const;
     std::uint64_t tick() const { return tick_; }
+    // The shots input is kept for deterministic collision tests; the live Server passes an empty array.
     bool advance(const PlayerArray<Vec2>& directions,
                  const PlayerArray<std::optional<Vec2>>& aims,
                  const PlayerArray<std::optional<Vec2>>& shots = {},
-                 const PlayerArray<SkillCasts>& casts = {},
-                 const PlayerArray<ShotReceipt>& receipts = {});
+                 const PlayerArray<SkillCasts>& casts = {});
 
 private:
     struct EarthSpikeLine {

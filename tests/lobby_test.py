@@ -197,10 +197,19 @@ def run(args):
         initial = start_game(a, c)
         direction = 1 if initial[a.id]["x"] < initial[c.id]["x"] else -1
         aim = {"x": direction, "y": 0}
+        # Legacy FIRE is ignored, including during an active match.
+        a.send("FIRE", aim=aim)
         a.send("INPUT", dx=direction, dy=0, aim=aim)
-        for _ in range(5):
-            a.send("FIRE", aim=aim)
-            time.sleep(.35)
+        moved = a.expect("GAME_SNAPSHOT", lambda snapshot:
+                         any(player["id"] == a.id and player["x"] != initial[a.id]["x"]
+                             for player in snapshot["players"]))
+        assert not moved["projectiles"], "disabled FIRE produced a projectile"
+        a.expect("GAME_SNAPSHOT", lambda snapshot:
+                 any(player["id"] == a.id and abs(player["x"] - initial[c.id]["x"]) <= 120
+                     for player in snapshot["players"]))
+        a.send("INPUT", dx=0, dy=0, aim=aim)
+        for slot in ("Q", "E", "R"):
+            a.send("CAST_SKILL", slot=slot, aim=aim)
         for peer in (a, c):
             result = peer.room("FINISHED")
             assert result["game"]["combat_ended"] and result["game"]["winner_id"] == a.id

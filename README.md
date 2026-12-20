@@ -60,7 +60,7 @@ python3 tests/lobby_test.py --server ./build/arena_server --port 9000
 
 ## Server 壓力測試
 
-`tests/load_test.py` 使用 Python 3 標準函式庫模擬 Client，會透過實際 TCP 協定登入、選角、固定頻率送出移動與瞄準、普攻、技能及 PING，並持續接收快照。模擬玩家維持在不同的縱向區域，讓對局可持續到量測結束。
+`tests/load_test.py` 使用 Python 3 標準函式庫模擬 Client，會透過實際 TCP 協定登入、選角、固定頻率送出移動與瞄準、技能及 PING，並持續接收快照。模擬玩家維持在不同的縱向區域，讓對局可持續到量測結束。
 
 先建置一份獨立的 Server 壓測版本。以下範例保留 `select()` 與單執行緒 Game Loop，將連線容量調為 1024 人，使用 TCP 19000。
 
@@ -83,7 +83,7 @@ python3 tests/load_test.py --host 192.168.1.42 --port 19000 \
 
 CSV 記錄成功登入、對局中的人數、接收端估計的 Tick Rate、Snapshot 頻率、封包到達間隔、RTT 的 p95／p99、接收流量及模擬程式本身的 CPU／排程延遲。使用 `--server` 或提供本機 Server 的 `--pid` 還可量測其 CPU 與記憶體。CPU 100% 代表一個邏輯核心的運算量。變更 `--input-hz` 可模擬不同的每人輸入頻率。
 
-已記錄初始 [Server 壓測基準](tests/load_test_results.md)，供後續比較架構優化結果。
+[Server 壓測基準](tests/load_test_results.md) 記錄先前含測試普攻的負載，供後續參考；目前壓測程式使用元素技能。
 
 ### Server 分段效能計時
 
@@ -105,7 +105,7 @@ python3 tests/profile_report.py load-results.csv server-profile.csv --csv profil
 - 每隔 50 ms 排定全房間的一次遊戲模擬，排程以原本的 deadline 加上 50 ms，避免延遲逐次累加。
 - 每輪最多執行 3 次固定步長的模擬（包含正常的一次），再為有變動的房間廣播最新快照。過載時若還有過期的 deadline，只捨棄排程時間債，遊戲內部 Tick 仍按實際模擬次數遞增。
 - Socket 採用非阻塞 I/O，收送各自保留輪流掃描的起點。一般使用下一個 Tick 前的剩餘時間，至少給就緒的 Socket 20 ms 的處理預算；已逾時時按延遲程度增加預算，最高 75 ms。若沒有更多就緒的 Socket，立即進入模擬。先接收及分派，再利用保留的傳送時間處理同一輪產生的回覆。每個讀取輪次每條連線最多分派 16 個完整封包，剩餘資料保留待下一輪處理。
-- 每個玩家的持續移動狀態可跨 Tick 使用，射擊與技能請求則只消耗一次。終局的最新快照在 FINISHED 房間狀態之前送出。
+- 每個玩家的持續移動狀態可跨 Tick 使用，技能請求則只消耗一次。終局的最新快照在 FINISHED 房間狀態之前送出。
 
 ### Client Interpolation
 
@@ -113,4 +113,4 @@ SFML Client 使用 Server 快照的 tick 作為時間基準，保留最多 32 �
 
 玩家輸入立即送往 Server，HP、冷卻、命中及勝負使用最新收到的權威狀態。本機瞄準方向即時跟隨滑鼠。沒有更新的快照時維持最後已知位置，物件消失或視野被遮蔽時立即從繪製資料移除。重賽、回大廳及斷線重連時會重設快照緩衝。
 
-本機左鍵普攻使用 Client-side Prediction。點擊時立即顯示預測子彈，Server 透過射擊編號確認請求與有效投射物，Client 在約 80 ms 內校正預測位置。Server 拒絕冷卻中的射擊或投射物已消失時，Client 移除預測子彈。遠端投射物仍使用原本的 100 ms 插值緩衝。
+攻擊使用 Q、E、R 元素技能。初期測試用的左鍵普攻已停用，Server 會忽略舊版 Client 送出的 FIRE 訊息。

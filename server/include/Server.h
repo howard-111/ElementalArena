@@ -47,8 +47,6 @@ struct ClientSession {
     int moveX = 0;
     int moveY = 0;
     std::optional<Vec2> aim;
-    std::optional<Vec2> pendingShot;
-    ShotReceipt shotReceipt{};
     SkillCasts pendingCasts{};
 
     void clear_game_input()
@@ -56,8 +54,6 @@ struct ClientSession {
         moveX = 0;
         moveY = 0;
         aim.reset();
-        pendingShot.reset();
-        shotReceipt = {};
         pendingCasts = {};
     }
 

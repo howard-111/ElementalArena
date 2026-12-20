@@ -105,7 +105,6 @@ void broadcast_room_state(const Room& room, Sessions& clients)
                 {"position", {{"x", player.position.x}, {"y", player.position.y}}},
                 {"aim", {{"x", player.aim.x}, {"y", player.aim.y}}},
                 {"hp", player.hp}, {"max_hp", player.max_hp},
-                {"processed_shot_id", player.processedShotId},
                 {"surfing", player.surfing},
                 {"mud_slow_ticks", player.mudSlowTicks},
                 {"first", element_name(player.first)}, {"second", element_name(player.second)},
@@ -754,10 +753,15 @@ void read_ready_clients(RoomManager& rooms, LobbyQueue& lobby, int& nextPlayerId
                     continue;
                 }
 
+                // FIRE was a temporary test attack. Keep accepting the message
+                // type for older clients, but ignore it in every game mode.
+                if (type == "FIRE")
+                    continue;
+
                 if (client.state != SessionState::InRoom)
                 {
                     // In-flight gameplay inputs may arrive after returning to the lobby.
-                    if (type != "INPUT" && type != "FIRE" && type != "CAST_SKILL")
+                    if (type != "INPUT" && type != "CAST_SKILL")
                         send_error(client, "NOT_IN_ROOM", "Join a match first");
                     continue;
                 }
@@ -824,27 +828,6 @@ void read_ready_clients(RoomManager& rooms, LobbyQueue& lobby, int& nextPlayerId
 
                     client.moveX = static_cast<int>(x);
                     client.moveY = static_cast<int>(y);
-                }
-                else if (type == "FIRE" && room.state == RoomState::PLAYING)
-                {
-                    const auto& payload = message.at("payload");
-                    const auto shot = read_aim(payload.at("aim"));
-                    std::uint64_t shotId = 0;
-                    if (payload.contains("shot_id"))
-                    {
-                        const auto& id = payload.at("shot_id");
-                        if (!id.is_number_integer() || id <= 0)
-                            throw std::runtime_error("FIRE shot_id must be a positive integer");
-                        shotId = id.get<std::uint64_t>();
-                        if (shotId <= client.shotReceipt.receivedThrough)
-                            continue;
-                        client.shotReceipt.receivedThrough = shotId;
-                    }
-                    if (!client.pendingShot)
-                    {
-                        client.pendingShot = shot;
-                        client.shotReceipt.requestId = shotId;
-                    }
                 }
                 else if (type == "CAST_SKILL" && room.state == RoomState::PLAYING)
                 {
@@ -953,9 +936,7 @@ bool simulate_room(Room& room, Sessions& clients, ServerProfiler& profiler)
     auto lookupTimer = profiler.measure(Phase::SessionLookup);
     PlayerArray<Vec2> directions{};
     PlayerArray<std::optional<Vec2>> aims{};
-    PlayerArray<std::optional<Vec2>> shots{};
     PlayerArray<SkillCasts> casts{};
-    PlayerArray<ShotReceipt> receipts{};
     PlayerArray<ClientSession*> recipients{};
 
     for (std::size_t i = 0; i < game.players().size(); ++i)
@@ -983,10 +964,6 @@ bool simulate_room(Room& room, Sessions& clients, ServerProfiler& profiler)
         };
         aims[i] = session->aim;
         session->aim.reset(); // Game keeps the accepted aim until another input changes it.
-        shots[i] = session->pendingShot;
-        receipts[i] = session->shotReceipt;
-        session->pendingShot.reset();
-        session->shotReceipt.requestId = 0;
         casts[i] = session->pendingCasts;
         session->pendingCasts = {};
     }
@@ -997,7 +974,7 @@ bool simulate_room(Room& room, Sessions& clients, ServerProfiler& profiler)
 
     profiler.record_simulation();
     auto simulationTimer = profiler.measure(Phase::GameSimulation);
-    const bool changed = game.advance(directions, aims, shots, casts, receipts);
+    const bool changed = game.advance(directions, aims, {}, casts);
     simulationTimer.stop();
     if (game.finished())
     {
@@ -1029,7 +1006,6 @@ void publish_snapshot(Room& room, Sessions& clients, ServerProfiler& profiler)
             {"x", player.position.x},
             {"y", player.position.y},
             {"hp", player.hp},
-            {"processed_shot_id", player.processedShotId},
             {"surfing", player.surfing},
             {"mud_slow_ticks", player.mudSlowTicks},
             {"cooldowns", {{"q", player.cooldowns[0]}, {"e", player.cooldowns[1]}, {"r", player.cooldowns[2]}}},
@@ -1069,11 +1045,6 @@ void publish_snapshot(Room& room, Sessions& clients, ServerProfiler& profiler)
         };
         if (projectile.secondElement != Element::NONE)
             snapshotProjectile["second_element"] = element_name(projectile.secondElement);
-        if (projectile.shotId != 0)
-        {
-            snapshotProjectile["shot_id"] = projectile.shotId;
-            snapshotProjectile["aim"] = {{"x", projectile.direction.x}, {"y", projectile.direction.y}};
-        }
         if (windBlade)
         {
             snapshotProjectile["aim"] = {{"x", projectile.direction.x}, {"y", projectile.direction.y}};

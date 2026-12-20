@@ -8,7 +8,6 @@ Elemental Arena 支援 1v1、3 人及 4 人 FFA、2v2。玩家從大廳選擇模
 |---|---|
 | 移動 | WASD |
 | 瞄準 | 滑鼠 |
-| 普攻 | 滑鼠左鍵 |
 | 第一、第二元素技能 | Q、E |
 | 組合技能 | R |
 | 顯示碰撞箱 | F3 |
@@ -52,7 +51,7 @@ ThinkPad 啟動 Client，將 IP 換成 Mac 當天的區網位址：
 ```
 
 1. 展示兩台實體設備登入同一台 Server，自行選擇模式並按 Find match。
-2. 選擇兩種元素、確認後開始 1v1，展示移動、瞄準、普攻、技能、碰撞與勝負。
+2. 選擇兩種元素、確認後開始 1v1，展示移動、瞄準、技能、碰撞與勝負。
 3. 展示重賽或返回大廳後重新配對。若有時間，可在兩台設備各開兩個 Client，展示 4 人 FFA 或 2v2。
 4. 保持 Client 視窗開啟，短暫中斷 ThinkPad 的區網連線再恢復，展示 20 秒重連寬限期及同一場對局。先在教室網路實測此流程。
 5. 若要展示網路部分的效能數據，使用 [壓測紀錄](../tests/load_test_results.md)。其中大廳配對壓測曾成功安排 1,018 位玩家、509 間雙人房，模擬頻率維持 20 Hz。
@@ -68,7 +67,7 @@ ThinkPad 啟動 Client，將 IP 換成 Mac 當天的區網位址：
 | [server/include/GameLoop.h](../server/include/GameLoop.h) | 50 ms 固定步長、追趕 Tick 與 I/O 時間預算。 |
 | [server/src/Game.cpp](../server/src/Game.cpp) | 權威位置、技能、傷害判定、隊伍與勝負。 |
 | [client/src/main.cpp](../client/src/main.cpp) | TCP 連線、登入與重連交握。 |
-| [client/src/ArenaWindow.cpp](../client/src/ArenaWindow.cpp) | SFML 大廳、顯示、輸入、心跳與自動重連、本機普攻預測。 |
+| [client/src/ArenaWindow.cpp](../client/src/ArenaWindow.cpp) | SFML 大廳、顯示、輸入、心跳與自動重連。 |
 | [client/src/SnapshotInterpolator.h](../client/src/SnapshotInterpolator.h) | 100 ms 快照緩衝與玩家／投射物插值。 |
 | [common/](../common/) | 共用 JSON 協定與 4-byte big-endian 封包長度前綴。|
 
@@ -76,4 +75,4 @@ ThinkPad 啟動 Client，將 IP 換成 Mac 當天的區網位址：
 
 ## 驗收紀錄
 
-macOS 已成功建置 Server、終端 Client 和 SFML GUI，CTest 3/3 通過。已完成多房間、大廳、3／4 人 FFA、2v2、重連、插值與本機射擊預測相關 TCP／單元測試。雙機 LAN 環境仍需使用最新版本完成實機遊玩確認。
+macOS 已成功建置 Server、終端 Client 和 SFML GUI，CTest 3/3 通過。已完成多房間、大廳、3／4 人 FFA、2v2、重連與插值相關 TCP／單元測試。雙機 LAN 環境仍需使用最新版本完成實機遊玩確認。

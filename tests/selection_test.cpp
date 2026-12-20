@@ -79,11 +79,11 @@ int main()
                 "a pending disconnect was returned as a valid recipient");
         sessions[1].dispatchPending = true;
         sessions[1].moveX = 1;
-        sessions[1].pendingShot = Vec2{1.f, 0.f};
+        sessions[1].pendingCasts[0] = Vec2{1.f, 0.f};
         sessions.remove_player(1);
         require(sessions[1].fd == -1 && sessions[1].player_id == -1 &&
                 sessions[1].room_id == 0 && !sessions[1].dropPending && !sessions[1].dispatchPending &&
-                sessions[1].moveX == 0 && !sessions[1].pendingShot &&
+                sessions[1].moveX == 0 && !sessions[1].pendingCasts[0] &&
                 sessions.find_player(41, 8) == nullptr,
                 "disconnect did not clear index and all session state");
 
@@ -115,12 +115,12 @@ int main()
         sessions[0].state = SessionState::Matchmaking;
         sessions[0].enter_room(12);
         sessions[0].moveX = 1;
-        sessions[0].pendingShot = Vec2{1.f, 0.f};
+        sessions[0].pendingCasts[0] = Vec2{1.f, 0.f};
         require(sessions.find_player(80, 12) == &sessions[0], "match did not attach to session");
         sessions[0].enter_lobby();
         require(sessions.find_player(80) == &sessions[0] && sessions.find_player(80, 12) == nullptr &&
                 sessions[0].state == SessionState::Lobby && sessions[0].moveX == 0 &&
-                !sessions[0].pendingShot && sessions.player_count() == 1,
+                !sessions[0].pendingCasts[0] && sessions.player_count() == 1,
                 "returning to lobby lost identity or retained game input");
         sessions.remove_player(0);
         require(sessions.player_count() == 0 && sessions.find_player(80) == nullptr,
@@ -132,12 +132,12 @@ int main()
         require(sessions.register_player(0, 90, 7, "Reconnect"), "reconnect setup failed");
         sessions[0].resumeToken = "test-token";
         sessions[0].moveX = 1;
-        sessions[0].pendingShot = Vec2{1.f, 0.f};
+        sessions[0].pendingCasts[0] = Vec2{1.f, 0.f};
         sessions[0].outgoing = {42};
         sessions[0].suspend(detachedAt);
         require(sessions.player_count() == 1 && !sessions.find_player(90) &&
                 sessions.find_room_session(90, 7) == &sessions[0] &&
-                sessions[0].moveX == 0 && !sessions[0].pendingShot && sessions[0].outgoing.empty(),
+                sessions[0].moveX == 0 && !sessions[0].pendingCasts[0] && sessions[0].outgoing.empty(),
                 "suspended player lost identity or retained old input");
         sessions[1].fd = 31;
         sessions[1].buffer = {1, 2, 3};

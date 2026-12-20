@@ -5,6 +5,7 @@
 #include "Protocol.h" // make_message, parse_message
 
 #include <SFML/Graphics.hpp> // RenderWindow, shapes, view, events, mouse
+#include <SFML/System/Sleep.hpp> // sf::sleep
 #include <cstdint> // std::uint8_t
 #include <algorithm> // std::clamp, std::find, std::max, std::min
 #include <vector> // std::vector
@@ -36,6 +37,8 @@ const std::array<sf::Color, 4> elementColors{
 };
 
 constexpr float hudHeight = 84.f;
+constexpr sf::Vector2u initialWindowSize{920u, 520u};
+constexpr sf::Vector2f menuSize{920.f, 520.f};
 
 sf::Color element_color(const std::string& element, sf::Color fallback)
 {
@@ -72,18 +75,6 @@ struct RenderedProjectile {
     std::optional<sf::Color> outline;
     std::optional<VisibleWindBlade> blade;
     std::optional<std::uint64_t> id;
-    int ownerId = -1;
-    std::uint64_t shotId = 0;
-    sf::Vector2f direction{};
-};
-
-struct LocalShotPrediction {
-    std::uint64_t shotId;
-    sf::Vector2f origin;
-    sf::Vector2f direction;
-    SnapshotInterpolator::Clock::time_point firedAt;
-    std::optional<SnapshotInterpolator::Clock::time_point> correctionAt;
-    sf::Vector2f correction{};
 };
 
 struct VisibleSteam {
@@ -161,10 +152,6 @@ struct ArenaState {
     std::map<int, int> hp;
     std::map<int, int> maxHp;
     std::vector<RenderedProjectile> projectiles;
-    std::vector<LocalShotPrediction> localShots;
-    std::uint64_t processedShotId = 0;
-    SnapshotInterpolator::Clock::time_point nextPredictedFire{};
-    SnapshotInterpolator::Clock::time_point lastSnapshotReceived{};
     std::vector<VisibleSteam> steamClouds;
     std::vector<VisibleFireWave> fireWaves;
     std::map<int, VisibleFlame> flames;
@@ -194,76 +181,6 @@ RenderPose capture_pose(const ArenaState& state)
             pose.projectiles.emplace(*projectile.id, projectile.position);
     }
     return pose;
-}
-
-constexpr float basicProjectileSpeed = 1200.f; // 60 world units per 50 ms server tick
-
-sf::Vector2f predicted_shot_position(const LocalShotPrediction& shot,
-                                    SnapshotInterpolator::Clock::time_point now)
-{
-    const float elapsed = std::chrono::duration<float>(now - shot.firedAt).count();
-    return shot.origin + shot.direction * (basicProjectileSpeed * elapsed);
-}
-
-std::vector<sf::Vector2f> reconcile_local_shots(ArenaState& state, RenderPose& pose,
-                                               int localId, SnapshotInterpolator::Clock::time_point now)
-{
-    std::vector<sf::Vector2f> pending;
-    if (state.phase != "PLAYING" || state.visionObscured)
-    {
-        state.localShots.clear();
-        return pending;
-    }
-
-    // Local basic projectiles use the newest server position plus at most one
-    // tick of visual travel, instead of the remote-entity interpolation delay.
-    const float sinceSnapshot = std::clamp(
-        std::chrono::duration<float>(now - state.lastSnapshotReceived).count(), 0.f, .05f);
-    for (const auto& shot : state.projectiles)
-    {
-        if (shot.ownerId != localId || shot.shotId == 0 || !shot.id)
-            continue;
-
-        const auto authoritative = shot.position + shot.direction * (basicProjectileSpeed * sinceSnapshot);
-        auto position = authoritative;
-        const auto found = std::find_if(state.localShots.begin(), state.localShots.end(),
-            [&](const LocalShotPrediction& prediction) { return prediction.shotId == shot.shotId; });
-        if (found != state.localShots.end())
-        {
-            if (!found->correctionAt)
-            {
-                found->correction = predicted_shot_position(*found, now) - authoritative;
-                found->correctionAt = now;
-            }
-            const float fraction = std::clamp(
-                std::chrono::duration<float>(now - *found->correctionAt).count() / .08f, 0.f, 1.f);
-            position += found->correction * (1.f - fraction);
-        }
-        pose.projectiles[*shot.id] = position;
-    }
-
-    for (auto it = state.localShots.begin(); it != state.localShots.end();)
-    {
-        const bool confirmed = std::any_of(state.projectiles.begin(), state.projectiles.end(),
-            [&](const RenderedProjectile& shot) {
-                return shot.ownerId == localId && shot.shotId == it->shotId;
-            });
-        if (!confirmed && (it->shotId <= state.processedShotId ||
-                          now - it->firedAt > std::chrono::milliseconds(350)))
-        {
-            it = state.localShots.erase(it);
-            continue;
-        }
-        if (!confirmed)
-        {
-            const auto position = predicted_shot_position(*it, now);
-            if (position.x >= 0.f && position.x <= state.arenaSize.x &&
-                position.y >= 0.f && position.y <= state.arenaSize.y)
-                pending.push_back(position);
-        }
-        ++it;
-    }
-    return pending;
 }
 
 struct MovementKeys {
@@ -338,9 +255,6 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
 
     if (state.phase != previousPhase || state.roomId != previousRoom)
     {
-        state.localShots.clear();
-        state.processedShotId = 0;
-        state.nextPredictedFire = {};
         state.error.clear();
         state.lobbyActionPending = false;
     }
@@ -404,7 +318,6 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
         state.maxHp[id] = player.at("max_hp").get<int>();
         if (id == localId)
         {
-            state.processedShotId = player.value("processed_shot_id", std::uint64_t{0});
             const auto first = player.at("first").get<std::string>();
             const auto second = player.at("second").get<std::string>();
             const bool steam = (first == "FIRE" && second == "WATER")
@@ -566,10 +479,7 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                 if (player.contains("team"))
                     state.teams[id] = player.at("team").get<int>();
                 if (id == localId)
-                {
                     state.mudSlowTicks = player.value("mud_slow_ticks", 0u);
-                    state.processedShotId = player.value("processed_shot_id", std::uint64_t{0});
-                }
                 if (id == localId && player.contains("cooldowns"))
                 {
                     const auto& cooldowns = player.at("cooldowns");
@@ -623,10 +533,6 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                         blade = VisibleWindBlade{{aim.at("x").get<float>(), aim.at("y").get<float>()},
                                                  projectile.at("radius").get<float>()};
                     }
-                    sf::Vector2f direction{};
-                    if (projectile.contains("aim"))
-                        direction = {projectile.at("aim").at("x").get<float>(),
-                                     projectile.at("aim").at("y").get<float>()};
                     state.projectiles.push_back({
                         {projectile.at("x").get<float>(), projectile.at("y").get<float>()},
                         kind != "BASIC",
@@ -635,15 +541,11 @@ bool receive_updates(int fd, std::vector<unsigned char>& buffer,
                         blade,
                         projectile.contains("id")
                             ? std::optional{projectile.at("id").get<std::uint64_t>()} : std::nullopt,
-                        projectile.value("owner_id", -1),
-                        projectile.value("shot_id", std::uint64_t{0}),
-                        direction,
                     });
                 }
             }
-            state.lastSnapshotReceived = SnapshotInterpolator::Clock::now();
             interpolation.push(payload.at("tick").get<std::uint64_t>(), capture_pose(state),
-                               state.lastSnapshotReceived);
+                               SnapshotInterpolator::Clock::now());
         }
         else if (type == "ERROR")
         {
@@ -822,7 +724,7 @@ std::string window_title(const ArenaState& state, int localId)
         if (!local_alive(state, localId))
             return label + "Eliminated | Waiting for result | Esc lobby";
         const bool surfing = state.surfingPlayers.count(localId) > 0;
-        std::string title = label + (surfing ? "Mouse to steer | LMB fire | F3" : "WASD | LMB fire | F3");
+        std::string title = label + (surfing ? "Mouse to steer | F3" : "WASD | Mouse aim | F3");
         constexpr std::array<const char*, 3> skillLabels{" | Q ", " | E ", " | R "};
         for (std::size_t slot = 0; slot < state.skillElements.size(); ++slot)
         {
@@ -865,6 +767,28 @@ std::string window_title(const ArenaState& state, int localId)
     if (state.second >= 0)
         title += " + " + std::string(elements[state.second]) + " | Enter";
     return title;
+}
+
+// Keep the menu's original logical coordinates and fit it uniformly to the
+// current window so cards, labels and mouse hit testing share one coordinate system.
+sf::View menu_view(sf::Vector2u windowSize)
+{
+    const sf::Vector2f window{windowSize};
+    const float scale = std::min(window.x / menuSize.x, window.y / menuSize.y);
+    const auto fitted = menuSize * scale;
+    sf::View view(menuSize / 2.f, menuSize);
+    view.setViewport({
+        {(window.x - fitted.x) / (2.f * window.x), (window.y - fitted.y) / (2.f * window.y)},
+        {fitted.x / window.x, fitted.y / window.y},
+    });
+    return view;
+}
+
+// Gameplay overlays use actual window pixels, including the 84-pixel HUD area.
+sf::View overlay_view(sf::Vector2u windowSize)
+{
+    const sf::Vector2f size{windowSize};
+    return sf::View(size / 2.f, size);
 }
 
 sf::View player_view(sf::Vector2f position, sf::Vector2u windowSize)
@@ -1104,7 +1028,7 @@ void draw_earth_spike(sf::RenderTarget& window, const VisibleEarthSpike& spike)
 }
 
 void draw_game(sf::RenderTarget& window, const ArenaState& state, const RenderPose& pose,
-               const std::vector<sf::Vector2f>& pendingShots, int localId, const sf::View& view, const std::optional<sf::Vector2f>& localAim, bool showHitboxes)
+               int localId, const sf::View& view, const std::optional<sf::Vector2f>& localAim, bool showHitboxes)
 {
     window.setView(view);
 
@@ -1210,15 +1134,6 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, const RenderPo
         window.draw(projectile);
     }
 
-    for (const auto& position : pendingShots)
-    {
-        sf::CircleShape projectile(state.projectileRadius);
-        projectile.setOrigin({state.projectileRadius, state.projectileRadius});
-        projectile.setPosition(position);
-        projectile.setFillColor(sf::Color(255, 234, 136));
-        window.draw(projectile);
-    }
-
     for (const auto& [id, flame] : state.flames)
         draw_flame(window, pose.positions.at(id), flame);
     for (const auto& [id, remaining] : state.healingEffects)
@@ -1270,7 +1185,6 @@ void draw_game(sf::RenderTarget& window, const ArenaState& state, const RenderPo
         };
         window.draw(line.data(), line.size(), sf::PrimitiveType::Lines);
     }
-    window.setView(window.getDefaultView());
 }
 
 void draw_label(sf::RenderTarget& window, const sf::Font& font, const std::string& label,
@@ -1287,7 +1201,7 @@ void draw_label(sf::RenderTarget& window, const sf::Font& font, const std::strin
 void draw_lobby(sf::RenderTarget& window, const sf::Font& font, const ArenaState& state,
                 sf::Vector2f mouse)
 {
-    const auto size = window.getDefaultView().getSize();
+    const auto size = window.getView().getSize();
     const float center = size.x / 2.f;
     const sf::Color muted(158, 181, 205);
     const bool idle = state.phase == "LOBBY";
@@ -1365,7 +1279,7 @@ void draw_lobby(sf::RenderTarget& window, const sf::Font& font, const ArenaState
 void draw_selection(sf::RenderTarget& window, const sf::Font* font, const ArenaState& state,
                     const SelectionLayout& layout, sf::Vector2f mouse)
 {
-    const float center = window.getDefaultView().getSize().x / 2.f;
+    const float center = window.getView().getSize().x / 2.f;
     const sf::Color muted(158, 181, 205);
     const bool locked = state.confirmed || state.confirmationPending;
     if (font)
@@ -1441,7 +1355,7 @@ void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaS
     constexpr std::array<const char*, 3> keys{"Q", "E", "R"};
     constexpr float width = 210.f;
     constexpr float gap = 12.f;
-    const sf::Vector2f viewport{window.getSize()};
+    const auto viewport = window.getView().getSize();
     const float start = (viewport.x - (width * keys.size() + gap * (keys.size() - 1))) / 2.f;
     const float y = viewport.y - hudHeight + 7.f;
 
@@ -1492,7 +1406,7 @@ void draw_skill_hud(sf::RenderWindow& window, const sf::Font& font, const ArenaS
 
 void draw_result(sf::RenderWindow& window, const sf::Font& font, const ArenaState& state, int localId)
 {
-    const sf::Vector2f viewport{window.getSize()};
+    const auto viewport = window.getView().getSize();
     sf::RectangleShape shade(viewport);
     shade.setFillColor(sf::Color(10, 16, 24, 165));
     window.draw(shade);
@@ -1522,8 +1436,9 @@ void draw_result(sf::RenderWindow& window, const sf::Font& font, const ArenaStat
 void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& receiveBuffer,
                       const std::string& serverIp, const std::string& resumeToken, int graceMs)
 {
-    sf::RenderWindow window(sf::VideoMode({920u, 520u}), "Elemental Arena",
-                            sf::Style::Titlebar | sf::Style::Close);
+    sf::RenderWindow window(sf::VideoMode(initialWindowSize), "Elemental Arena",
+                            sf::Style::Default);
+    window.setMinimumSize(sf::Vector2u{720u, 440u});
     window.setFramerateLimit(60);
     window.setKeyRepeatEnabled(false);
 
@@ -1537,7 +1452,7 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
     std::optional<sf::Vector2f> lastAim;
     std::string lastTitle;
     bool showHitboxes = false;
-    const auto selectionLayout = selection_layout(window.getDefaultView().getSize());
+    const auto selectionLayout = selection_layout(menuSize);
 
     using Clock = std::chrono::steady_clock;
     auto lastPong = Clock::now();
@@ -1545,7 +1460,6 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
     Clock::time_point retryDeadline{};
     Clock::time_point nextRetry{};
     std::uint64_t pingNonce = 0;
-    std::uint64_t nextShotId = 1;
 
     const auto begin_reconnect = [&] {
         if (serverFd != -1)
@@ -1553,8 +1467,6 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
         serverFd = -1;
         receiveBuffer.clear();
         interpolation.reset();
-        state.localShots.clear();
-        state.nextPredictedFire = {};
         keys = MovementKeys{};
         lastDirection = {};
         lastAim.reset();
@@ -1633,17 +1545,34 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
             }
         }
 
-        auto pose = state.phase == "PLAYING" && !interpolation.empty()
+        const auto pose = state.phase == "PLAYING" && !interpolation.empty()
             ? interpolation.render(SnapshotInterpolator::Clock::now()) : capture_pose(state);
         const auto localPlayer = pose.positions.find(localId);
-        const auto view = localPlayer == pose.positions.end()
-            ? std::nullopt : std::optional{player_view(localPlayer->second, window.getSize())};
+        auto windowSize = window.getSize();
+        if (windowSize.x == 0 || windowSize.y <= hudHeight)
+            windowSize = initialWindowSize;
+        auto menuView = menu_view(windowSize);
+        auto overlayView = overlay_view(windowSize);
+        auto view = localPlayer == pose.positions.end()
+            ? std::nullopt : std::optional{player_view(localPlayer->second, windowSize)};
 
         std::optional<sf::Vector2f> localAim;
         try
         {
             while (const auto event = window.pollEvent())
             {
+                if (const auto* resized = event->getIf<sf::Event::Resized>())
+                {
+                    if (resized->size.x > 0 && resized->size.y > hudHeight)
+                    {
+                        menuView = menu_view(resized->size);
+                        overlayView = overlay_view(resized->size);
+                        if (localPlayer != pose.positions.end())
+                            view = player_view(localPlayer->second, resized->size);
+                    }
+                    continue;
+                }
+
                 const auto* pressed = event->getIf<sf::Event::KeyPressed>();
                 if (event->is<sf::Event::Closed>())
                 {
@@ -1728,16 +1657,16 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
                         continue;
                     if (state.phase == "LOBBY" || state.phase == "QUEUED")
                     {
-                        const auto point = window.mapPixelToCoords(click->position, window.getDefaultView());
+                        const auto point = window.mapPixelToCoords(click->position, menuView);
                         if (state.phase == "LOBBY")
                         {
                             for (int index = 0; index < 4; ++index)
                             {
-                                if (lobby_mode_button(window.getDefaultView().getSize(), index).contains(point))
+                                if (lobby_mode_button(menuView.getSize(), index).contains(point))
                                     select_lobby_mode(state, index);
                             }
                         }
-                        if (lobby_button(window.getDefaultView().getSize()).contains(point))
+                        if (lobby_button(menuView.getSize()).contains(point))
                             request_lobby_action(serverFd, state, state.phase == "LOBBY"
                                 ? "MATCHMAKE" : "CANCEL_MATCHMAKE");
                         continue;
@@ -1745,31 +1674,8 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
                     if (state.phase == "SELECTING")
                     {
                         handle_selection_click(serverFd, state, selectionLayout,
-                            window.mapPixelToCoords(click->position, window.getDefaultView()));
+                            window.mapPixelToCoords(click->position, menuView));
                         continue;
-                    }
-                    if (state.phase != "PLAYING" || !local_alive(state, localId))
-                        continue;
-
-                    const auto aim = mouse_aim(window, view, click->position);
-                    const auto previousAim = state.aims.find(localId);
-                    if (aim || previousAim != state.aims.end())
-                    {
-                        const auto direction = aim ? *aim : previousAim->second;
-                        const auto shotId = nextShotId++;
-                        send_message(serverFd, "FIRE", {
-                            {"aim", {{"x", direction.x}, {"y", direction.y}}},
-                            {"shot_id", shotId},
-                        });
-                        const auto firedAt = SnapshotInterpolator::Clock::now();
-                        if (!state.visionObscured && localPlayer != pose.positions.end() &&
-                            firedAt >= state.nextPredictedFire)
-                        {
-                            state.localShots.push_back({shotId, localPlayer->second, direction, firedAt,
-                                                        std::nullopt, {}});
-                            // Basic attacks are limited to one shot every five server ticks.
-                            state.nextPredictedFire = firedAt + std::chrono::milliseconds(250);
-                        }
                     }
                 }
                 if (const auto* released = event->getIf<sf::Event::KeyReleased>())
@@ -1807,18 +1713,23 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
             localAim.reset();
         }
 
-        const auto pendingShots = reconcile_local_shots(state, pose, localId,
-                                                        SnapshotInterpolator::Clock::now());
         const auto title = window_title(state, localId);
         if (title != lastTitle)
         {
             window.setTitle(title);
             lastTitle = title;
         }
+        const auto frameSize = window.getSize();
+        if (frameSize.x == 0 || frameSize.y <= hudHeight)
+        {
+            sf::sleep(sf::milliseconds(16));
+            continue;
+        }
         window.clear(sf::Color(19, 26, 34));
+        window.setView(menuView);
         if ((state.phase == "RECONNECTING" || state.phase == "DISCONNECTED") && hasInterfaceFont)
         {
-            const auto center = sf::Vector2f{window.getSize()} / 2.f;
+            const auto center = menuView.getSize() / 2.f;
             const auto label = state.phase == "RECONNECTING" ? "Reconnecting..." : "Connection lost";
             draw_label(window, interfaceFont, label, 32u, center - sf::Vector2f{0.f, 35.f}, sf::Color::White);
             const auto detail = state.phase == "RECONNECTING"
@@ -1832,24 +1743,25 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
         else if ((state.phase == "LOBBY" || state.phase == "QUEUED" || state.phase == "WAITING"
             || state.phase == "CONNECTING") && hasInterfaceFont)
             draw_lobby(window, interfaceFont, state,
-                       window.mapPixelToCoords(sf::Mouse::getPosition(window), window.getDefaultView()));
+                       window.mapPixelToCoords(sf::Mouse::getPosition(window), menuView));
         else if (state.phase == "SELECTING")
             draw_selection(window, hasInterfaceFont ? &interfaceFont : nullptr, state, selectionLayout,
-                           window.mapPixelToCoords(sf::Mouse::getPosition(window), window.getDefaultView()));
+                           window.mapPixelToCoords(sf::Mouse::getPosition(window), menuView));
         else if (view && (state.phase == "PLAYING" || state.combatEnded))
-            draw_game(window, state, pose, pendingShots, localId, *view, localAim, showHitboxes);
+            draw_game(window, state, pose, localId, *view, localAim, showHitboxes);
+        window.setView(overlayView);
         if (hasInterfaceFont && state.phase == "PLAYING")
         {
             if (local_alive(state, localId))
                 draw_skill_hud(window, interfaceFont, state, localId);
             else
                 draw_label(window, interfaceFont, "Eliminated  /  Waiting for result  /  Esc lobby",
-                           19u, {window.getSize().x / 2.f, window.getSize().y - hudHeight / 2.f},
+                           19u, {overlayView.getSize().x / 2.f, overlayView.getSize().y - hudHeight / 2.f},
                            sf::Color(179, 190, 207));
         }
         if (hasInterfaceFont && state.offlinePlayers > 0 && state.phase == "PLAYING")
             draw_label(window, interfaceFont, std::to_string(state.offlinePlayers) + " player(s) reconnecting",
-                       16u, {window.getSize().x / 2.f, 52.f}, sf::Color(179, 190, 207));
+                       16u, {overlayView.getSize().x / 2.f, 52.f}, sf::Color(179, 190, 207));
         if (hasInterfaceFont && state.phase == "FINISHED")
             draw_result(window, interfaceFont, state, localId);
         window.display();
