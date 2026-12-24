@@ -21,6 +21,7 @@
 #include <string> // std::string
 #include <sys/socket.h> // recv, MSG_DONTWAIT
 #include <unistd.h> // close
+#include <utility> // std::move
 #include <chrono> // steady_clock, seconds, milliseconds
 
 bool send_frame(int fd, const std::vector<unsigned char>& frame);
@@ -149,6 +150,9 @@ struct ArenaState {
     std::optional<int> winner;
     std::optional<int> winnerTeam;
     std::map<int, int> teams;
+    std::map<int, std::string> nicknames;
+    std::string leaveNotice; // 多人對局中有人退出時顯示的文字。
+    std::chrono::steady_clock::time_point leaveNoticeUntil{};
     std::map<int, int> hp;
     std::map<int, int> maxHp;
     std::vector<RenderedProjectile> projectiles;
@@ -219,6 +223,38 @@ void send_message(int fd, const std::string& type, const Json& payload)
         throw ConnectionLost("Could not send " + type);
 }
 
+// 介面字型不含中文等字元，這類暱稱改用玩家 ID 顯示。
+std::string display_name(int id, const std::string& nickname)
+{
+    const bool printable = !nickname.empty() && std::all_of(nickname.begin(), nickname.end(),
+        [](unsigned char c) { return c >= 32 && c < 127; });
+    return printable ? nickname : "Player " + std::to_string(id);
+}
+
+// 比對前後兩次 ROOM_STATE 的成員，找出已退出（或重連逾時）的玩家。
+// 1v1 有人離開時對局直接結束，由結果畫面顯示 Opponent disconnected。
+void update_leave_notice(ArenaState& state, std::map<int, std::string> current, bool sameRoom)
+{
+    const bool inMatch = state.phase == "PLAYING" || state.phase == "FINISHED";
+    if (!sameRoom || !inMatch)
+        state.leaveNotice.clear();
+    else if (state.roomCapacity > 2)
+    {
+        std::string left;
+        for (const auto& [id, name] : state.nicknames)
+        {
+            if (current.count(id) == 0)
+                left += (left.empty() ? "" : ", ") + display_name(id, name);
+        }
+        if (!left.empty())
+        {
+            state.leaveNotice = left + " left the match";
+            state.leaveNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+    }
+    state.nicknames = std::move(current);
+}
+
 void apply_room_state(ArenaState& state, const Json& payload, int localId)
 {
     const auto previousPhase = state.phase;
@@ -236,6 +272,7 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
     state.confirmedPlayers = 0;
     state.rematchAvailable = payload.value("rematch_available", false);
     state.rematchReady = false;
+    std::map<int, std::string> nicknames;
     for (const auto& player : players)
     {
         const bool confirmed = player.at("confirmed").get<bool>();
@@ -244,6 +281,7 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
         const int id = player.at("id").get<int>();
         const int team = player.value("team", -1);
         state.teams[id] = team;
+        nicknames[id] = player.value("nickname", "");
         state.confirmedPlayers += confirmed ? 1 : 0;
         if (id == localId)
         {
@@ -252,6 +290,8 @@ void apply_room_state(ArenaState& state, const Json& payload, int localId)
             state.rematchReady = player.value("rematch_ready", false);
         }
     }
+
+    update_leave_notice(state, std::move(nicknames), state.roomId == previousRoom);
 
     if (state.phase != previousPhase || state.roomId != previousRoom)
     {
@@ -673,6 +713,14 @@ bool local_alive(const ArenaState& state, int localId)
 {
     const auto player = state.hp.find(localId);
     return player != state.hp.end() && player->second > 0;
+}
+
+// 送出技能前先檢查冷卻，Server 仍會做最終判定。
+// 剩餘一個 Tick（50 ms）以內就放行，因為 Server 收到時冷卻已經結束。
+bool skill_ready(const ArenaState& state, std::size_t slot)
+{
+    constexpr float serverTick = 0.05f;
+    return state.skillCooldowns[slot] <= serverTick;
 }
 
 void request_lobby_action(int fd, ArenaState& state, const char* type)
@@ -1633,13 +1681,15 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
                     if (state.phase == "PLAYING" && local_alive(state, localId) && window.hasFocus()
                         && (pressed->code == Key::Q || pressed->code == Key::E || pressed->code == Key::R))
                     {
+                        const std::size_t slot = pressed->code == Key::Q ? 0 : (pressed->code == Key::E ? 1 : 2);
+                        if (!skill_ready(state, slot))
+                            continue;
                         const auto pixel = sf::Mouse::getPosition(window);
                         const auto aim = mouse_aim(window, view, pixel);
                         const auto previousAim = state.aims.find(localId);
                         if (aim || previousAim != state.aims.end())
                         {
                             const auto direction = aim ? *aim : previousAim->second;
-                            const std::size_t slot = pressed->code == Key::Q ? 0 : (pressed->code == Key::E ? 1 : 2);
                             constexpr std::array<const char*, 3> slotNames{"Q", "E", "R"};
                             Json payload{
                                 {"slot", slotNames[slot]},
@@ -1764,6 +1814,10 @@ void run_arena_window(int& serverFd, int localId, std::vector<unsigned char>& re
                        16u, {overlayView.getSize().x / 2.f, 52.f}, sf::Color(179, 190, 207));
         if (hasInterfaceFont && state.phase == "FINISHED")
             draw_result(window, interfaceFont, state, localId);
+        if (hasInterfaceFont && !state.leaveNotice.empty() && Clock::now() < state.leaveNoticeUntil
+            && (state.phase == "PLAYING" || state.phase == "FINISHED"))
+            draw_label(window, interfaceFont, state.leaveNotice, 20u,
+                       {overlayView.getSize().x / 2.f, 80.f}, sf::Color(255, 206, 153));
         window.display();
     }
 }

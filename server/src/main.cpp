@@ -78,7 +78,6 @@ void broadcast_room_state(const Room& room, Sessions& clients)
             continue;
 
         const auto& selection = room.selections.at(playerId);
-        // TODO(與 Client 組員確認)：目前雙方可看到尚未確認的元素選擇。
         players.push_back({
             {"id", playerId},
             {"team", team_for_slot(room.mode, slot)},
@@ -269,6 +268,7 @@ HelloResult handle_hello(RoomManager& rooms, LobbyQueue& lobby, int& nextPlayerI
     if (message.at("type") != "HELLO")
         throw std::runtime_error("Expected HELLO as the first message");
 
+    // reconnection after unexpected disconnection
     const auto& payload = message.at("payload");
     if (payload.contains("resume_token"))
     {
@@ -310,8 +310,9 @@ HelloResult handle_hello(RoomManager& rooms, LobbyQueue& lobby, int& nextPlayerI
         return HelloResult::ClosingAfterSend;
     }
 
+    // give the client a random number for identity check to reconnection
     const auto resumeToken = reconnectEnabled ? make_resume_token() : std::string{};
-    // Preserve the original automatic-join protocol for older clients.
+    // Preserve the original automatic-join protocol for older clients
     Room* room = nullptr;
     if (!lobbyMode)
     {
@@ -512,6 +513,15 @@ int open_listener()
         return -1;
     }
 
+    // 允許 Server 關閉後立即重啟，不必等舊連線的 TIME_WAIT 結束。
+    const int reuse = 1;
+    if (setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1)
+    {
+        std::perror("setsockopt");
+        close(listenFd);
+        return -1;
+    }
+
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(serverPort);
@@ -668,7 +678,7 @@ void read_ready_clients(RoomManager& rooms, LobbyQueue& lobby, int& nextPlayerId
         auto& client = clients[id];
         const bool ready = client.fd != -1 && !client.dropPending && !client.closeAfterSend
             && (client.dispatchPending || FD_ISSET(client.fd, &readable));
-        if (ready && Clock::now() >= deadline)
+        if (ready && Clock::now() >= deadline) // read the message in the next tick due to timeout
             break;
 
         cursor = (id + 1) % clients.size();
@@ -719,7 +729,7 @@ void read_ready_clients(RoomManager& rooms, LobbyQueue& lobby, int& nextPlayerId
                 client.lastSeen = Clock::now();
                 const auto& type = message.at("type");
 
-                if (client.player_id < 0)
+                if (client.player_id < 0) // the first time get the user's message (HELLO)
                 {
                     if (handle_hello(rooms, lobby, nextPlayerId, id, clients, message)
                         == HelloResult::ClosingAfterSend)
@@ -899,7 +909,7 @@ void accept_client(int listenFd, Sessions& clients)
     }
 
     bool assigned = false;
-    for (auto& client : clients)
+    for (auto& client : clients) // find a empty slot
     {
         if (client.fd == -1 && client.player_id < 0)
         {
@@ -939,6 +949,7 @@ bool simulate_room(Room& room, Sessions& clients, ServerProfiler& profiler)
     PlayerArray<SkillCasts> casts{};
     PlayerArray<ClientSession*> recipients{};
 
+    // Find all the players (online)
     for (std::size_t i = 0; i < game.players().size(); ++i)
     {
         const int playerId = game.players()[i].player_id;
@@ -958,6 +969,7 @@ bool simulate_room(Room& room, Sessions& clients, ServerProfiler& profiler)
         auto* session = recipients[i];
         if (!session)
             continue;
+        // Keep the direction since if the player keep hold a key the direction won't be update
         directions[i] = {
             static_cast<float>(session->moveX),
             static_cast<float>(session->moveY),
@@ -1180,18 +1192,18 @@ bool process_network(int listenFd, RoomManager& rooms, LobbyQueue& lobby, Sessio
 {
     using Phase = ServerProfiler::Phase;
     auto cleanupTimer = profiler.measure(Phase::Cleanup);
-    drop_pending_clients(rooms, lobby, clients);
+    drop_pending_clients(rooms, lobby, clients); // clear the disconnected connections
     cleanupTimer.stop();
 
     auto setupTimer = profiler.measure(Phase::SocketSetup);
     fd_set readable;
     fd_set writable;
     bool bufferedWork = false;
-    const int maxFd = prepare_socket_sets(listenFd, clients, readable, writable, bufferedWork);
+    const int maxFd = prepare_socket_sets(listenFd, clients, readable, writable, bufferedWork); // set up the read/write fd sets
     setupTimer.stop();
 
     const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
-        scheduler.deadline() - Clock::now());
+        scheduler.deadline() - Clock::now()); // calculate the remaining time to check whether we run out of time (50 ms)
     timeval timeout{};
     if (!bufferedWork && remaining.count() > 0)
         timeout.tv_usec = remaining.count();
@@ -1210,13 +1222,13 @@ bool process_network(int listenFd, RoomManager& rooms, LobbyQueue& lobby, Sessio
     }
 
     const auto ioStart = Clock::now();
-    const auto ioDeadline = scheduler.network_deadline(ioStart);
+    const auto ioDeadline = scheduler.network_deadline(ioStart); // give i/o at least 20 ms to handle
     // Leave time to send responses produced by this receive/dispatch pass.
     const auto sendReserve = std::min((ioDeadline - ioStart) / 3,
                                       Clock::duration(std::chrono::milliseconds(10)));
     const auto readDeadline = ioDeadline - sendReserve;
 
-    if (FD_ISSET(listenFd, &readable))
+    if (FD_ISSET(listenFd, &readable)) // add new client, find an empty slot in Sessions
     {
         auto acceptTimer = profiler.measure(Phase::Accept);
         accept_client(listenFd, clients);
@@ -1244,6 +1256,7 @@ void run_game_ticks(RoomManager& rooms, Sessions& clients, TickScheduler& schedu
 
     const auto scheduled = scheduler.deadline();
     updates.clear();
+    // Find all the rooms that are currently in game
     for (auto& entry : rooms)
     {
         auto& room = entry.second;
@@ -1301,17 +1314,17 @@ int main(int argc, char* argv[])
     if (listenFd == -1)
         return 1;
 
-    Sessions clients{};
-    RoomManager rooms(maxRooms);
+    Sessions clients{}; // an array to record the info of all clients
+    RoomManager rooms(maxRooms); // set the max number of rooms
     LobbyQueue lobby;
     int nextPlayerId = 0;
     std::cout << "Listening on 0.0.0.0:" << serverPort << '\n';
 
-    TickScheduler scheduler(Clock::now());
+    TickScheduler scheduler(Clock::now()); // just a timer to set the next update time (now + 50 ms)
     std::size_t readCursor = 0;
     std::size_t writeCursor = 0;
-    std::vector<RoomUpdate> updates;
-    updates.reserve(maxRooms);
+    std::vector<RoomUpdate> updates; // to check whether any of the rooms has been updated to broadcast the change
+    updates.reserve(maxRooms); // pre-allocate needed space
 
     while (process_network(listenFd, rooms, lobby, clients, nextPlayerId, scheduler,
                            readCursor, writeCursor, profiler))

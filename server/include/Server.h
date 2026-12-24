@@ -95,7 +95,7 @@ public:
         playerToSlot_.reserve(Capacity);
     }
 
-    // 登入後即登記 Player ID；roomId 為 0 代表在大廳等待操作。
+    // 登入後即登記 Player ID，roomId 為 0 代表在大廳等待操作。
     bool register_player(std::size_t slot, int playerId, int roomId, std::string nickname)
     {
         if (slot >= sessions_.size() || playerId < 0 || roomId < 0)
@@ -193,7 +193,7 @@ public:
 
     std::size_t player_count() const { return playerToSlot_.size(); }
 
-    // 先移除索引，再清空 Slot，讓同一個 Slot 能安全給下一條連線使用。
+    // 先移除索引，再清空 Slot，讓同一個 Slot 能安全給下一條連線使用
     void remove_player(std::size_t slot)
     {
         auto& session = sessions_.at(slot);
