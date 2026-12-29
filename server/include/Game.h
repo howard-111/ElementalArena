@@ -115,8 +115,6 @@ struct EarthSpike {
 
 class Game {
 public:
-    // TODO(與組員確認)：暫定 1280×720 世界單位、左上原點、x 向右 y 向下。
-    // 暫定 HP 100、左右出生點；這些是初始展示值，並非定稿平衡數值。
     static constexpr float width = 1280.0f;
     static constexpr float height = 720.0f;
     static constexpr float player_radius = 15.0f;
